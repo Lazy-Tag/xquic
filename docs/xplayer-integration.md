@@ -17,3 +17,8 @@ the chosen protocol build.
 The initial extracted snapshot has a known CUnit crash in
 xqc_test_conn_early_data_reject. Extraction does not repair that behavior.
 Protocol fixes must follow this repository's AGENTS.md and validation rules.
+
+BoringSSL is this repository's submodule at third_party/boringssl,
+pinned to e1379ff5eb8562274c3dbf68ce01fd5998fab356. Initialize it
+with git submodule update --init --recursive. TLS ownership stays with
+the protocol dependency, including when XPlayer embeds this project.

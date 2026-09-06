@@ -1,7 +1,8 @@
 build/
 bss/
 *.swp
-third_party/
+third_party/*
+!third_party/boringssl/
 .idea/
 .agents/
 .claude/
