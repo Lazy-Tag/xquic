@@ -4,6 +4,7 @@
 
 
 #include "src/transport/scheduler/xqc_scheduler_backup.h"
+#include "src/transport/scheduler/xqc_scheduler_ack_v1.h"
 #include "src/transport/scheduler/xqc_scheduler_common.h"
 #include "src/transport/xqc_send_ctl.h"
 
@@ -24,7 +25,7 @@ xqc_backup_scheduler_init(void *scheduler, xqc_log_t *log, xqc_scheduler_params_
 xqc_path_ctx_t *
 xqc_backup_scheduler_get_path(void *scheduler, xqc_connection_t *conn, 
     xqc_packet_out_t *packet_out, int check_cwnd, int reinject, 
-    xqc_bool_t *cc_blocked)
+    xqc_bool_t *cc_blocked, xqc_path_ctx_t *bound_path)
 {
     xqc_path_ctx_t *best_path[XQC_PATH_CLASS_PERF_CLASS_SIZE];
     xqc_bool_t has_path[XQC_PATH_CLASS_PERF_CLASS_SIZE];
@@ -187,4 +188,5 @@ const xqc_scheduler_callback_t xqc_backup_scheduler_cb = {
     .xqc_scheduler_init      = xqc_backup_scheduler_init,
     .xqc_scheduler_get_path  = xqc_backup_scheduler_get_path,
     .xqc_scheduler_handle_conn_event = xqc_backup_scheduler_handle_conn_event,
+    .xqc_scheduler_get_ack_path     = xqc_scheduler_get_ack_path_v1,
 };

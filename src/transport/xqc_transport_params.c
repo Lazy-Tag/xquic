@@ -173,10 +173,28 @@ xqc_transport_params_calc_length(const xqc_transport_params_t *params,
         }
     }
 
-    if (params->enable_pmtud > 0) {
-        len += xqc_put_varint_len(XQC_TRANSPORT_PARAM_PMTUD_OPTIONS) +
-               xqc_put_varint_len(xqc_put_varint_len(params->enable_pmtud)) +
-               xqc_put_varint_len(params->enable_pmtud);
+    if (params->mp_scheduler_t) {
+        len += xqc_put_varint_len(XQC_TRANSPORT_PARAM_MP_ATTACH_STREAM) +
+                xqc_put_varint_len(xqc_put_varint_len(params->mp_scheduler_t)) +
+                xqc_put_varint_len(params->mp_scheduler_t);
+    }
+
+    if (params->mp_extension_freq) {
+        len += xqc_put_varint_len(XQC_TRANSPORT_PARAM_MP_EXTENSION_FREQ) +
+                xqc_put_varint_len(xqc_put_varint_len(params->mp_extension_freq)) +
+                xqc_put_varint_len(params->mp_extension_freq);
+    }
+
+    if (params->mp_ack_schedule) {
+        len += xqc_put_varint_len(XQC_TRANSPORT_PARAM_MP_ACK_SCHEDULE) +
+                xqc_put_varint_len(xqc_put_varint_len(params->mp_ack_schedule)) +
+                xqc_put_varint_len(params->mp_ack_schedule);
+    }
+
+    if (params->mp_enable_reinjection) {
+        len += xqc_put_varint_len(XQC_TRANSPORT_PARAM_MP_ENABLE_REINJECTION) +
+                xqc_put_varint_len(xqc_put_varint_len(params->mp_enable_reinjection)) +
+                xqc_put_varint_len(params->mp_enable_reinjection);
     }
 
     if (params->close_dgram_redundancy == XQC_RED_SET_CLOSE) {
@@ -425,8 +443,24 @@ xqc_encode_transport_params(const xqc_transport_params_t *params,
         }
     }
 
-    if (params->enable_pmtud) {
-        p = xqc_put_varint_param(p, XQC_TRANSPORT_PARAM_PMTUD_OPTIONS, params->enable_pmtud);
+    if (params->mp_scheduler_t) {
+        p = xqc_put_varint_param(p, XQC_TRANSPORT_PARAM_MP_ATTACH_STREAM,
+                                 params->mp_scheduler_t);
+    }
+
+    if (params->mp_extension_freq) {
+        p = xqc_put_varint_param(p, XQC_TRANSPORT_PARAM_MP_EXTENSION_FREQ,
+                                 params->mp_extension_freq);
+    }
+
+    if (params->mp_ack_schedule) {
+        p = xqc_put_varint_param(p, XQC_TRANSPORT_PARAM_MP_ACK_SCHEDULE,
+                                 params->mp_ack_schedule);
+    }
+
+    if (params->mp_enable_reinjection) {
+        p = xqc_put_varint_param(p, XQC_TRANSPORT_PARAM_MP_ENABLE_REINJECTION,
+                                 params->mp_enable_reinjection);
     }
 
     if (params->close_dgram_redundancy == XQC_RED_SET_CLOSE) {
@@ -790,6 +824,36 @@ xqc_decode_enable_multipath(xqc_transport_params_t *params, xqc_transport_params
     return XQC_OK;
 }
 
+
+static xqc_int_t
+xqc_decode_mp_ack_schedule(xqc_transport_params_t *params, xqc_transport_params_type_t exttype,
+    const uint8_t *p, const uint8_t *end, uint64_t param_type, uint64_t param_len)
+{
+    XQC_DECODE_VINT_VALUE(&params->mp_ack_schedule, p, end);
+}
+
+static xqc_int_t
+xqc_decode_mp_scheduler_t(xqc_transport_params_t *params, xqc_transport_params_type_t exttype,
+    const uint8_t *p, const uint8_t *end, uint64_t param_type, uint64_t param_len)
+{
+    XQC_DECODE_VINT_VALUE(&params->mp_scheduler_t, p, end);
+}
+
+static xqc_int_t
+xqc_decode_mp_enable_reinjection(xqc_transport_params_t *params, xqc_transport_params_type_t exttype,
+    const uint8_t *p, const uint8_t *end, uint64_t param_type, uint64_t param_len)
+{
+    XQC_DECODE_VINT_VALUE(&params->mp_enable_reinjection, p, end);
+}
+
+static xqc_int_t
+xqc_decode_mp_extension_freq(xqc_transport_params_t *params, xqc_transport_params_type_t exttype,
+    const uint8_t *p, const uint8_t *end, uint64_t param_type, uint64_t param_len)
+{
+    XQC_DECODE_VINT_VALUE(&params->mp_extension_freq, p, end);
+}
+
+
 static xqc_int_t
 xqc_decode_enable_pmtud(xqc_transport_params_t *params, xqc_transport_params_type_t exttype,
     const uint8_t *p, const uint8_t *end, uint64_t param_type, uint64_t param_len)
@@ -1008,6 +1072,10 @@ xqc_trans_param_decode_func xqc_trans_param_decode_func_list[] = {
     xqc_decode_enable_multipath,
     xqc_decode_max_datagram_frame_size,
     xqc_decode_close_dgram_redundancy,
+    xqc_decode_mp_ack_schedule,
+    xqc_decode_mp_scheduler_t,
+    xqc_decode_mp_enable_reinjection,
+    xqc_decode_mp_extension_freq,
 #ifdef XQC_ENABLE_FEC
     xqc_decode_fec_version,
     xqc_decode_encoder_schemes,
@@ -1045,7 +1113,11 @@ xqc_trans_param_get_index(uint64_t param_type)
     case XQC_TRANSPORT_PARAM_ACTIVE_CONNECTION_ID_LIMIT:
     case XQC_TRANSPORT_PARAM_INITIAL_SOURCE_CONNECTION_ID:
     case XQC_TRANSPORT_PARAM_RETRY_SOURCE_CONNECTION_ID:
-        return (xqc_tp_decoder_index_t)param_type;
+    case XQC_TRANSPORT_PARAM_MP_ACK_SCHEDULE:
+    case XQC_TRANSPORT_PARAM_MP_ATTACH_STREAM:
+    case XQC_TRANSPORT_PARAM_MP_ENABLE_REINJECTION:
+    case XQC_TRANSPORT_PARAM_MP_EXTENSION_FREQ:
+        return param_type;
     
     case XQC_TRANSPORT_PARAM_INIT_MAX_PATH_ID_V10:
         return XQC_TP_DECODER_ENABLE_MULTIPATH;
@@ -1180,6 +1252,11 @@ xqc_decode_transport_params(xqc_transport_params_t *params,
     params->enable_multipath = 0;
     params->multipath_version = XQC_ERR_MULTIPATH_VERSION;
     params->init_max_path_id = 0;
+
+    params->mp_scheduler_t = 0;
+    params->mp_ack_schedule = 0;
+    params->mp_enable_reinjection = 0;
+    params->mp_extension_freq = 20;
 
     /* init fec params value */
     params->enable_encode_fec = 0;

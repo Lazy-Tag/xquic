@@ -46,8 +46,9 @@ xqc_default_reinj_can_reinject_after_sched(xqc_default_reinj_ctl_t *rctl,
     xqc_packet_out_t *po)
 {
     xqc_connection_t *conn = rctl->conn;
+    xqc_bool_t empty = xqc_list_empty(&conn->conn_send_queue->sndq_send_packets);
 
-    if (xqc_list_empty(&conn->conn_send_queue->sndq_send_packets)
+    if (empty
         && ((po->po_frame_types & XQC_FRAME_BIT_STREAM) 
             || (po->po_frame_types & XQC_FRAME_BIT_MAX_STREAM_DATA)
             || (po->po_frame_types & XQC_FRAME_BIT_RESET_STREAM)

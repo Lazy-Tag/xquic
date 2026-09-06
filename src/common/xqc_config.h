@@ -46,4 +46,11 @@ static const unsigned char CR = '\r';
 
 #define XQC_MICROS_PER_SECOND 1000000   /* 1s=1000000us */
 
+#ifndef XQC_QOE_SCHED_DEBUG_LOG
+#define XQC_QOE_SCHED_DEBUG_LOG 0
+#endif
+
+#define XQC_LOW_THRESHOLD 0.2
+#define XQC_HIGH_THRESHOLD 1.0
+
 #endif /*_XQC_H_CONFIG_INCLUDED_*/

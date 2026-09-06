@@ -43,11 +43,14 @@ typedef struct xqc_ack_info_s {
 typedef struct xqc_ack_sent_entry_s {
     xqc_packet_number_t pkt_num;
     xqc_packet_number_t largest_ack;
+    uint64_t            path_id;
+    xqc_usec_t          sent_time;
 } xqc_ack_sent_entry_t;
+
+#define XQC_ACK_SENT_RECORD_CAPACITY 8
 
 typedef struct xqc_ack_sent_record_s {
     xqc_rarray_t       *ack_sent;
-    xqc_usec_t          last_add_time;
 } xqc_ack_sent_record_t;
 
 void xqc_recv_record_log(xqc_connection_t *conn, xqc_recv_record_t *recv_record);
@@ -74,6 +77,8 @@ void xqc_ack_sent_record_destroy(xqc_ack_sent_record_t *record);
 
 int xqc_ack_sent_record_add(xqc_ack_sent_record_t *record, xqc_packet_out_t *packet_out, xqc_usec_t srtt, xqc_usec_t now);
 
-xqc_packet_number_t xqc_ack_sent_record_on_ack(xqc_ack_sent_record_t *record, xqc_ack_info_t *ack_info);
+size_t xqc_ack_sent_record_on_ack(xqc_ack_sent_record_t *record,
+    xqc_ack_info_t *ack_info, xqc_ack_sent_entry_t *acked_entries,
+    size_t acked_entries_cap);
 
 #endif /* _XQC_RECV_RECORD_H_INCLUDED_ */

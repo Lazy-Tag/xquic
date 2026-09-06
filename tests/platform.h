@@ -5,6 +5,8 @@
 #ifndef PLATFORM_H
 #define PLATFORM_H
 
+#include <errno.h>
+
 #if defined(_WIN64) || defined(WIN64) || defined(_WIN32) || defined(WIN32)
 #define XQC_SYS_WINDOWS
 #endif

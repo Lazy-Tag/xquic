@@ -32,8 +32,7 @@
 
 #include "common.h"
 #include "xqc_hq.h"
-
-
+#include "src/http3/xqc_h3_request.h"
 
 
 #define XQC_PACKET_TMP_BUF_LEN 1500
@@ -109,6 +108,15 @@ typedef struct xqc_demo_svr_quic_config_s {
 
     /* ack on any path */
     int  mp_ack_on_any_path;
+
+    /* reduce ack frequency */
+    int  mp_tack;
+
+    /* ack schedule */
+    int  mp_ack_schedule;
+
+    /* attach stream on specific path */
+    int  mp_scheduler_t;
 
     /* scheduler */
     char mp_sched[32];
@@ -229,6 +237,8 @@ typedef struct xqc_demo_svr_user_stream_s {
     size_t                      send_body_len;
     size_t                      recv_body_len;
     char                       *recv_buf;
+    long                        range_start;
+    long                        range_end;
 
     // xqc_demo_svr_user_conn_t         *conn;
     xqc_demo_svr_resource_t     res;  /* resource info */
@@ -304,6 +314,13 @@ xqc_demo_svr_write_log_file(xqc_log_level_t lvl, const void *buf, size_t size, v
     write_len = write(ctx->log_fd, line_break, 1);
     if (write_len < 0) {
         printf("write log failed, errno: %d\n", get_sys_errno());
+    }
+
+    if (lvl == XQC_LOG_REPORT) {
+        ssize_t stdout_written = write(STDOUT_FILENO, buf, size);
+        (void)stdout_written;
+        stdout_written = write(STDOUT_FILENO, line_break, 1);
+        (void)stdout_written;
     }
 }
 
@@ -438,7 +455,7 @@ xqc_demo_svr_hq_conn_create_notify(xqc_hq_conn_t *hqc, const xqc_cid_t *cid, voi
     memcpy(&user_conn->cid, cid, sizeof(*cid));
 
     /* set addr info */
-    xqc_hq_conn_get_peer_addr(hqc, (struct sockaddr *)&user_conn->peer_addr, 
+    xqc_hq_conn_get_peer_addr(hqc, (struct sockaddr *)&user_conn->peer_addr,
                               sizeof(user_conn->peer_addr), &user_conn->peer_addrlen);
 
     return 0;
@@ -456,9 +473,11 @@ xqc_demo_svr_hq_conn_close_notify(xqc_hq_conn_t *conn, const xqc_cid_t *cid, voi
     xqc_demo_svr_user_conn_t *user_conn = (xqc_demo_svr_user_conn_t*)conn_user_data;
     xqc_conn_stats_t stats = xqc_conn_get_stats(user_conn->ctx->engine, cid);
     printf("send_count:%u, lost_count:%u, tlp_count:%u, recv_count:%u, srtt:%"PRIu64" "
-            "early_data_flag:%d, conn_err:%d, ack_info:%s, path_info:%s\n", stats.send_count,
+            "avg_allocation_ack_delay:%.3f, early_data_flag:%d, conn_err:%d, "
+            "ack_info:%s, path_info:%s\n", stats.send_count,
             stats.lost_count, stats.tlp_count, stats.recv_count, stats.srtt,
-            stats.early_data_flag, stats.conn_err, stats.ack_info, stats.conn_info);
+            stats.avg_allocation_ack_delay, stats.early_data_flag,
+            stats.conn_err, stats.ack_info, stats.conn_info);
     free(user_conn);
     user_conn = NULL;
 
@@ -535,7 +554,7 @@ xqc_demo_svr_hq_send_file(xqc_hq_request_t *hqr, xqc_demo_svr_user_stream_t *use
                 if (res->buf_len <= 0) {
                     return -1;
                 }
-                
+
             } else {
                 res->buf_len = res->total_len - res->total_offset;
                 res->buf_len = res->buf_len > res->buf_size ? res->buf_size : res->buf_len;
@@ -702,9 +721,11 @@ xqc_demo_svr_h3_conn_close_notify(xqc_h3_conn_t *h3_conn, const xqc_cid_t *cid,
     xqc_demo_svr_user_conn_t *user_conn = (xqc_demo_svr_user_conn_t*)conn_user_data;
     xqc_conn_stats_t stats = xqc_conn_get_stats(user_conn->ctx->engine, cid);
     printf("send_count:%u, lost_count:%u, tlp_count:%u, recv_count:%u, srtt:%"PRIu64" "
-            "early_data_flag:%d, conn_err:%d, ack_info:%s, path_info:%s\n", stats.send_count,
+            "avg_allocation_ack_delay:%.3f, early_data_flag:%d, conn_err:%d, "
+            "ack_info:%s, path_info:%s\n", stats.send_count,
             stats.lost_count, stats.tlp_count, stats.recv_count, stats.srtt,
-            stats.early_data_flag, stats.conn_err, stats.ack_info, stats.conn_info);
+            stats.avg_allocation_ack_delay, stats.early_data_flag,
+            stats.conn_err, stats.ack_info, stats.conn_info);
 
     free(user_conn);
     user_conn = NULL;
@@ -712,7 +733,7 @@ xqc_demo_svr_h3_conn_close_notify(xqc_h3_conn_t *h3_conn, const xqc_cid_t *cid,
 }
 
 
-void 
+void
 xqc_demo_svr_h3_conn_handshake_finished(xqc_h3_conn_t *h3_conn, void *conn_user_data)
 {
     DEBUG;
@@ -733,6 +754,8 @@ xqc_demo_svr_h3_request_create_notify(xqc_h3_request_t *h3_request, void *strm_u
     user_stream->h3_request = h3_request;
 
     // user_stream->conn = (xqc_demo_svr_user_conn_t*)strm_user_data;
+    user_stream->range_start = 0;
+    user_stream->range_end = -1;
 
     xqc_h3_request_set_user_data(h3_request, user_stream);
     user_stream->recv_buf = calloc(1, REQ_BUF_SIZE);
@@ -790,6 +813,11 @@ xqc_demo_svr_send_body(xqc_demo_svr_user_stream_t *user_stream)
 {
     int ret = 0;
     xqc_demo_svr_resource_t *res = &user_stream->res;
+    if (!xqc_h3_request_qoe_video_is_head(user_stream->h3_request)) {
+        xqc_h3_request_qoe_defer_video_head_write(user_stream->h3_request);
+        return 0;
+    }
+
     while (res->total_offset < res->total_len) {    /* still have bytes to be sent */
         char *send_buf = NULL;  /* the buf need to be sent */
         int send_len = 0;       /* len of the the buf gonna be sent */
@@ -802,7 +830,9 @@ xqc_demo_svr_send_body(xqc_demo_svr_user_stream_t *user_stream)
             /* prev buf sent, read new buf and send */
             res->buf_offset = 0;
             if (!svr_ctx.args->quic_cfg.dummy_mode) {
-                res->buf_len = fread(res->buf, 1, res->buf_size, res->fp);
+                long need_sent = res->total_len - res->total_offset;
+                long read_len = res->buf_size > need_sent? need_sent : res->buf_size;
+                res->buf_len = fread(res->buf, 1, (size_t) read_len, res->fp);
                 if (res->buf_len <= 0) {
                     return -1;
                 }
@@ -818,7 +848,7 @@ xqc_demo_svr_send_body(xqc_demo_svr_user_stream_t *user_stream)
         }
 
         /* send buf */
-        int fin = send_len + res->total_offset == res->total_len ? 1 : 0;
+        int fin = send_len + res->total_offset >= res->total_len ? 1 : 0;
         ret = xqc_demo_svr_request_send_body(user_stream, send_buf, send_len, fin);
 
         if (ret > 0) {
@@ -830,7 +860,7 @@ xqc_demo_svr_send_body(xqc_demo_svr_user_stream_t *user_stream)
 
         } else {
             printf("send file data failed!!: ret: %d\n", ret);
-            return -1;
+            return ret;
         }
     }
 
@@ -872,7 +902,7 @@ xqc_demo_svr_handle_h3_request(xqc_demo_svr_user_stream_t *user_stream,
     if (!svr_ctx.args->quic_cfg.dummy_mode) {
         /* format file path */
         char file_path[PATH_LEN] = {0};
-        snprintf(file_path, sizeof(file_path), "%s%s", 
+        snprintf(file_path, sizeof(file_path), "%s%s",
                 svr_ctx.args->env_cfg.source_file_dir, user_stream->recv_buf);
         user_stream->res.fp = fopen(file_path, "rb");
         if (NULL == user_stream->res.fp) {
@@ -896,7 +926,42 @@ xqc_demo_svr_handle_h3_request(xqc_demo_svr_user_stream_t *user_stream,
         }
     }
 
-    /* create buf */
+    /* 处理 Range：如果客户端请求了部分数据，则调整读取起始点和返回的 Content-Length */
+    long start = user_stream->range_start;
+    long end = user_stream->range_end;
+    if (start < 0) {
+        start = 0;
+    }
+    // 如果 end 未指定（-1），则取文件总长度减1
+    if (end < 0 || end >= user_stream->res.total_len) {
+        end = user_stream->res.total_len - 1;
+    }
+    // 校验范围合法性
+    if (start > end || start >= user_stream->res.total_len) {
+        xqc_demo_svr_set_rsp_header_value_int(&rsp_hdrs, H3_HDR_STATUS, 416);
+        goto h3_handle_error;
+    }
+    // 调整文件指针到 Range 起始处
+    if (fseek(user_stream->res.fp, start, SEEK_SET) != 0) {
+        printf("fseek error\n");
+        goto h3_handle_error;
+    }
+    // 计算应返回的字节数
+    size_t range_len = end - start + 1;
+    // 更新响应头，设置 Content-Length 和 Content-Range
+    xqc_demo_svr_set_rsp_header_value_int(&rsp_hdrs, H3_HDR_CONTENT_LENGTH, range_len);
+    // 这里简单将 Content-Range 拼接到 rsp_hdr_buf 中（实际生产环境需更严格格式）
+    snprintf(rsp_hdr_buf[H3_HDR_STATUS], RSP_HDR_BUF_LEN, "bytes %ld-%ld %ld", start, end, user_stream->res.total_len);
+    if (user_stream->range_end < 0) {
+        // 如果是部分响应，状态码应为206
+        xqc_demo_svr_set_rsp_header_value_int(&rsp_hdrs, H3_HDR_STATUS, 200);
+    } else {
+        xqc_demo_svr_set_rsp_header_value_int(&rsp_hdrs, H3_HDR_STATUS, 206);
+    }
+
+    user_stream->res.total_len = range_len;
+
+    /* 创建发送缓冲区 */
     user_stream->res.buf = (char *)malloc(READ_FILE_BUF_LEN);
     if (NULL == user_stream->res.buf) {
         printf("error create response buf\n");
@@ -905,12 +970,7 @@ xqc_demo_svr_handle_h3_request(xqc_demo_svr_user_stream_t *user_stream,
     }
     user_stream->res.buf_size = READ_FILE_BUF_LEN;
 
-
-    xqc_demo_svr_set_rsp_header_value_int(&rsp_hdrs, H3_HDR_CONTENT_LENGTH,
-        user_stream->res.total_len);
-    xqc_demo_svr_set_rsp_header_value_int(&rsp_hdrs, H3_HDR_STATUS, 200);
-
-    /* send header first */
+    /* 发送响应头 */
     if (user_stream->header_sent == 0) {
         ret = xqc_h3_request_send_headers(user_stream->h3_request, &rsp_hdrs, 0);
         if (ret < 0) {
@@ -954,19 +1014,52 @@ xqc_demo_svr_h3_request_read_notify(xqc_h3_request_t *h3_request, xqc_request_no
 
         /* print headers */
         for (int i = 0; i < headers->count; i++) {
-            /* save path */
-            if (strcmp((char *)headers->headers[i].name.iov_base, ":path") == 0) {
-                strncpy(user_stream->recv_buf, (char *)headers->headers[i].value.iov_base,
-                    headers->headers[i].value.iov_len);
+            char *name = (char *)headers->headers[i].name.iov_base;
+            char *value = (char *)headers->headers[i].value.iov_base;
+
+            printf("%s = %s\n", name, value);
+            if (strcmp(name, ":path") == 0) {
+                strncpy(user_stream->recv_buf, value, headers->headers[i].value.iov_len);
             }
-            printf("%s = %s\n", (char *)headers->headers[i].name.iov_base,
-                (char *)headers->headers[i].value.iov_base);
+
+            if (strcasecmp(name, "range") == 0) {
+                // Range 头的格式一般为 "bytes=start-end"
+
+                if (strncmp(value, "bytes=", 6) == 0) {
+                    char *range_str = value + 6;
+                    // 解析 start
+                    char *dash = strchr(range_str, '-');
+                    if (dash) {
+                        *dash = '\0';
+                        user_stream->range_start = atol(range_str);
+                        // dash后面的部分为 end
+                        dash++;
+                        if (strlen(dash) > 0) {
+                            user_stream->range_end = atol(dash);
+                        } else {
+                            user_stream->range_end = -1;  // 表示到文件末尾
+                        }
+                    }
+                }
+            }
+
+            if (strcasecmp(name, "weight") == 0) {
+                xqc_h3_request_set_stream_weight(h3_request, atof(value));
+            }
+
+            if (strcasecmp(name, "x-amphi-video-index") == 0) {
+                xqc_h3_request_set_qoe_video_index(h3_request, atoi(value));
+            }
+
+            if (strcasecmp(name, "x-chorus-expected-time-us") == 0) {
+                xqc_h3_request_set_chorus_expected_time(
+                    h3_request, strtoull(value, NULL, 10));
+            }
         }
-
-        /* TODO: if recv headers once for all? */
         user_stream->header_recvd = 1;
-
-    } else if (flag & XQC_REQ_NOTIFY_READ_BODY) {   /* recv body */
+    }
+    else if (flag & XQC_REQ_NOTIFY_READ_BODY) {
+        // 继续读 body 的逻辑（不变）
         char buff[4096] = {0};
         size_t buff_size = 4096;
         ssize_t read = 0;
@@ -1004,7 +1097,7 @@ xqc_demo_svr_h3_request_write_notify(xqc_h3_request_t *h3_request, void *strm_us
     xqc_demo_svr_user_stream_t *user_stream = (xqc_demo_svr_user_stream_t *)strm_user_data;
     int ret = xqc_demo_svr_send_body(user_stream);
 
-    return ret;
+    return ret == -XQC_ESTREAM_RESET? 0 : ret;
 }
 
 
@@ -1081,6 +1174,9 @@ xqc_demo_svr_socket_read_handler(xqc_demo_svr_ctx_t *ctx, int fd)
                                       (struct sockaddr *)(&peer_addr), peer_addrlen,
                                       (xqc_usec_t)recv_time, ctx);
         if (ret != XQC_OK) {
+            if (ret == -XQC_ECONN_NFOUND) {
+                continue;
+            }
             printf("server_read_handler: packet process err, ret: %d\n", ret);
             return;
         }
@@ -1220,7 +1316,7 @@ xqc_demo_svr_usage(int argc, char *argv[])
             "\n"
             "Options:\n"
             "   -p    Server port.\n"
-            "   -c    Congestion Control Algorithm. r:reno b:bbr c:cubic P:copa \n"
+            "   -c    Congestion Control Algorithm. b:BBR B:BBRv2 c:CUBIC r:Reno P:Copa\n"
             "   -C    Pacing on.\n"
             "   -l    Log level. e:error d:debug.\n"
             "   -L    xquic log directory.\n"
@@ -1231,10 +1327,13 @@ xqc_demo_svr_usage(int argc, char *argv[])
             "   -i    use interop mode\n"
             "   -M    enable MPQUIC.\n"
             "   -P    enable MPQUIC to return ACK_MPs on any paths.\n"
-            "   -s    multipath scheduler (interop, minrtt, backup), default: interop\n"
+            "   -s    multipath scheduler (interop, minrtt, backup, ecf, chorus), default: interop\n"
             "   -R    Reinjection (1,2,4) \n"
             "   -u    Keyupdate packet threshold\n"
             "   -F    MTU size (default: 1200)\n"
+            "   -W    enable tack to reduce ack frequency, default: false\n"
+            "   -X    enable ACK schedule, default: false\n"
+            "   -Y    enable attach stream on specific path, default false\n"
             , prog);
 }
 
@@ -1280,7 +1379,8 @@ void
 xqc_demo_svr_parse_args(int argc, char *argv[], xqc_demo_svr_args_t *args)
 {
     int ch = 0;
-    while ((ch = getopt(argc, argv, "p:c:CD:l:L:6k:rdMiPs:R:u:a:F:f:")) != -1) {
+    double p1, p2;
+    while ((ch = getopt(argc, argv, "p:c:CD:l:L:6k:rdMiPWXYs:R:u:a:F:f:")) != -1) {
         switch (ch) {
         /* listen port */
         case 'p':
@@ -1291,10 +1391,13 @@ xqc_demo_svr_parse_args(int argc, char *argv[], xqc_demo_svr_args_t *args)
         /* congestion control */
         case 'c':
             printf("option cong_ctl :%s\n", optarg);
-            /* r:reno b:bbr c:cubic P:copa */
+            /* b:BBR B:BBRv2 c:CUBIC r:Reno P:Copa */
             switch (*optarg) {
             case 'b':
                 args->net_cfg.cc = CC_TYPE_BBR;
+                break;
+            case 'B':
+                args->net_cfg.cc = CC_TYPE_BBR2;
                 break;
             case 'c':
                 args->net_cfg.cc = CC_TYPE_CUBIC;
@@ -1373,6 +1476,20 @@ xqc_demo_svr_parse_args(int argc, char *argv[], xqc_demo_svr_args_t *args)
             args->quic_cfg.mp_ack_on_any_path = 1;
             break;
 
+        case 'W':
+            printf("option enable tack to reduce ack frequency\n");
+            args->quic_cfg.mp_tack = 1;
+            break;
+
+        case 'X':
+            printf("option enable ACK schedule \n");
+            args->quic_cfg.mp_ack_schedule = 1;
+            break;
+
+        case 'Y':
+            printf("option enable mutli-path scheduling\n");
+            args->quic_cfg.mp_scheduler_t = 1;
+            break;
         case 's':
             printf("option scheduler: %s\n", optarg);
             strncpy(args->quic_cfg.mp_sched, optarg, 31);
@@ -1488,6 +1605,11 @@ xqc_demo_svr_init_conn_settings(xqc_engine_t *engine, xqc_demo_svr_args_t *args)
     case CC_TYPE_BBR:
         ccc = xqc_bbr_cb;
         break;
+#ifdef XQC_ENABLE_BBR2
+    case CC_TYPE_BBR2:
+        ccc = xqc_bbr2_cb;
+        break;
+#endif
     case CC_TYPE_CUBIC:
         ccc = xqc_cubic_cb;
         break;
@@ -1518,6 +1640,14 @@ xqc_demo_svr_init_conn_settings(xqc_engine_t *engine, xqc_demo_svr_args_t *args)
 #endif
     }
 
+    if (strncmp(args->quic_cfg.mp_sched, "ecf", strlen("ecf")) == 0) {
+        sched = xqc_ecf_scheduler_cb;
+    }
+
+    if (strncmp(args->quic_cfg.mp_sched, "chorus", strlen("chorus")) == 0) {
+        sched = xqc_chorus_scheduler_cb;
+    }
+
     /* init connection settings */
     xqc_conn_settings_t conn_settings = {
         .pacing_on  =   args->net_cfg.pacing,
@@ -1532,8 +1662,15 @@ xqc_demo_svr_init_conn_settings(xqc_engine_t *engine, xqc_demo_svr_args_t *args)
         .enable_multipath = args->quic_cfg.multipath,
         .init_max_path_id = args->quic_cfg.max_initial_paths,
         .mp_ack_on_any_path = args->quic_cfg.mp_ack_on_any_path,
+        .mp_tack = args->quic_cfg.mp_tack,
+        .mp_ack_schedule = args->quic_cfg.mp_ack_schedule,
+        .mp_extension_freq = 20,
+        .mp_scheduler_t = args->quic_cfg.mp_scheduler_t,
         .scheduler_callback = sched,
-        .reinj_ctl_callback = xqc_deadline_reinj_ctl_cb,
+        .reinj_ctl_callback =
+            strncmp(args->quic_cfg.mp_sched, "chorus", strlen("chorus")) == 0
+            ? xqc_chorus_reinj_ctl_cb
+            : xqc_deadline_reinj_ctl_cb,
         .mp_enable_reinjection = args->quic_cfg.reinjection,
         .standby_path_probe_timeout = 1000,
         .keyupdate_pkt_threshold = args->quic_cfg.keyupdate_pkt_threshold,
@@ -1627,6 +1764,9 @@ xqc_demo_svr_init_xquic_engine(xqc_demo_svr_ctx_t *ctx, xqc_demo_svr_args_t *arg
         break;
     case 'w':
         config.cfg_log_level = XQC_LOG_WARN;
+        break;
+    case 's':
+        config.cfg_log_level = XQC_LOG_STATS;
         break;
     case 'e':
         config.cfg_log_level = XQC_LOG_ERROR;

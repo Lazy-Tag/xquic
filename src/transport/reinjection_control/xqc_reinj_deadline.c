@@ -22,6 +22,7 @@
 #include "src/common/xqc_priority_q.h"
 #include "src/common/xqc_memory_pool.h"
 #include "src/common/xqc_random.h"
+#include "src/transport/scheduler/xqc_scheduler_common.h"
 
 #include "xquic/xqc_errno.h"
 
@@ -65,7 +66,7 @@ xqc_deadline_reinj_check_packet(xqc_packet_out_t *po)
 }
 
 static xqc_bool_t
-xqc_deadline_reinj_can_reinject_before_sched(xqc_deadline_reinj_ctl_t *rctl, 
+xqc_deadline_reinj_can_reinject_before_sched(xqc_deadline_reinj_ctl_t *rctl,
     xqc_packet_out_t *po)
 {
     if (!xqc_deadline_reinj_check_packet(po)) {
@@ -74,22 +75,43 @@ xqc_deadline_reinj_can_reinject_before_sched(xqc_deadline_reinj_ctl_t *rctl,
 
     xqc_connection_t *conn = rctl->conn;
     xqc_usec_t now = xqc_monotonic_timestamp();
-    xqc_usec_t min_srtt = xqc_conn_get_min_srtt(conn, 0);
+    xqc_path_ctx_t *po_path = xqc_conn_find_path_by_path_id(conn, po->po_path_id);
+    if (!po_path) {
+        return XQC_FALSE;
+    }
+
+    xqc_send_ctl_t *send_ctl = po_path->path_send_ctl;
+    xqc_usec_t srtt = xqc_send_ctl_get_srtt(send_ctl);
+    xqc_usec_t min_srtt = xqc_conn_get_min_srtt(conn, XQC_FALSE);
 
     double   factor      = conn->conn_settings.reinj_flexible_deadline_srtt_factor;
     double   flexible    = factor * min_srtt;
     uint64_t hard        = conn->conn_settings.reinj_hard_deadline;
     uint64_t lower_bound = conn->conn_settings.reinj_deadline_lower_bound;
     double   deadline    = xqc_max(xqc_min(flexible, (double)hard), (double)lower_bound);
+    double   buffer_time = conn->conn_qoe_state.buffered_time;
 
-    xqc_log(conn->log, XQC_LOG_DEBUG, 
+    xqc_log(conn->log, XQC_LOG_DEBUG,
             "|deadline:%f|factor:%.4f|min_srtt:%ui|flexible:%f|hard:%ui|"
             "lower_bound:%ui|now:%ui|sent_time:%ui|frame:%s|",
-            deadline, factor, min_srtt, flexible, hard, 
-            lower_bound, now, po->po_sent_time, 
+            deadline, factor, min_srtt, flexible, hard,
+            lower_bound, now, po->po_sent_time,
             xqc_frame_type_2_str(conn->engine, po->po_frame_types));
 
-    if ((double)(now - po->po_sent_time) >= deadline) {   
+
+    if ((double)(now - po->po_sent_time) < deadline) {
+        return XQC_FALSE;
+    }
+
+    if (conn->conn_type == XQC_CONN_TYPE_CLIENT) {
+        return XQC_TRUE;
+    }
+
+    if (buffer_time > XQC_HIGH_THRESHOLD) {
+        return XQC_FALSE;
+    }
+
+    if (buffer_time < XQC_LOW_THRESHOLD || (double) srtt > buffer_time * 1e6) {
         return XQC_TRUE;
     }
 
@@ -98,7 +120,7 @@ xqc_deadline_reinj_can_reinject_before_sched(xqc_deadline_reinj_ctl_t *rctl,
 
 
 static xqc_bool_t
-xqc_deadline_reinj_can_reinject_after_send(xqc_deadline_reinj_ctl_t *rctl, 
+xqc_deadline_reinj_can_reinject_after_send(xqc_deadline_reinj_ctl_t *rctl,
     xqc_packet_out_t *po)
 {
     if (!xqc_deadline_reinj_check_packet(po)) {
@@ -110,21 +132,21 @@ xqc_deadline_reinj_can_reinject_after_send(xqc_deadline_reinj_ctl_t *rctl,
     xqc_path_perf_class_t path_class;
 
     path = xqc_conn_find_path_by_path_id(conn, po->po_path_id);
-    
+
     if (path) {
         path_class = xqc_path_get_perf_class(path);
-        if (path_class == XQC_PATH_CLASS_STANDBY_LOW 
+        if (path_class == XQC_PATH_CLASS_STANDBY_LOW
             || path_class == XQC_PATH_CLASS_AVAILABLE_LOW)
         {
             return XQC_TRUE;
         }
     }
-    
+
     return XQC_FALSE;
 }
 
 static xqc_bool_t
-xqc_deadline_reinj_can_reinject(void *ctl, 
+xqc_deadline_reinj_can_reinject(void *ctl,
     xqc_packet_out_t *po, xqc_reinjection_mode_t mode)
 {
     xqc_bool_t can_reinject = XQC_FALSE;

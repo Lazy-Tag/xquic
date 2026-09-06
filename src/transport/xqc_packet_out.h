@@ -47,6 +47,7 @@ typedef enum {
     XQC_POF_SPURIOUS_LOSS       = 1 << 20,
     XQC_POF_USE_FEC             = 1 << 21,
     XQC_POF_STREAM_NO_LEN       = 1 << 22,  /* for stream without LEN bit, shouldn't attach different frame to it */
+    XQC_POF_QOE_ACK             = 1 << 23,
 } xqc_packet_out_flag_t;
 
 typedef struct xqc_po_stream_frame_s {
@@ -105,9 +106,13 @@ typedef struct xqc_packet_out_s {
     uint64_t                po_dgram_id;
 
     /* Multipath */
-    uint8_t                 po_path_flag;
+    uint16_t                po_path_flag;
     uint64_t                po_path_id;
+    uint64_t                po_path_to_be_ack;
     unsigned int            po_cc_size; /* TODO: check cc size != send size */
+    unsigned int            po_extension_offset;
+    unsigned int            po_extension_length;
+    unsigned int            po_extension_time_offset;
 
     /* Reinjection */
     uint64_t                po_stream_offset;
@@ -127,6 +132,7 @@ typedef struct xqc_packet_out_s {
 
     uint64_t                po_new_cid_seq;
     uint32_t                po_new_cid_path;
+    uint32_t                po_ack_frame_cnt;
 } xqc_packet_out_t;
 
 xqc_bool_t xqc_packet_out_on_specific_path(xqc_connection_t *conn, 
@@ -139,13 +145,21 @@ xqc_bool_t xqc_packet_out_can_pto_probe(xqc_packet_out_t *po, uint64_t path_id);
 
 void xqc_packet_out_remove_ack_frame(xqc_packet_out_t *po);
 
+void xqc_packet_out_remove_extension_frame(xqc_packet_out_t *po);
+
+int xqc_packet_out_update_extension_time(xqc_packet_out_t *po,
+    xqc_usec_t generate_time);
+
+int xqc_packet_out_attach_pending_extension(xqc_connection_t *conn,
+    xqc_packet_out_t *po, uint64_t path_id);
+
 xqc_packet_out_t *xqc_packet_out_create(size_t po_buf_cap);
 
 void xqc_packet_out_copy(xqc_packet_out_t *dst, xqc_packet_out_t *src);
 
 xqc_packet_out_t *xqc_packet_out_get(xqc_send_queue_t *send_queue);
 
-xqc_packet_out_t *xqc_packet_out_get_and_insert_send(xqc_send_queue_t *send_queue, enum xqc_pkt_type pkt_type);
+xqc_packet_out_t *xqc_packet_out_get_and_insert_send(xqc_send_queue_t *send_queue, enum xqc_pkt_type pkt_type, xqc_list_head_t* head);
 
 void xqc_packet_out_destroy(xqc_packet_out_t *packet_out);
 
@@ -167,10 +181,11 @@ xqc_int_t xqc_write_ack_or_mp_ack_or_ext_ack_to_one_packet(xqc_connection_t *con
 
 int xqc_write_ack_to_one_packet(xqc_connection_t *conn, xqc_packet_out_t *packet_out, xqc_pkt_num_space_t pns);
 
-int xqc_write_ping_to_packet(xqc_connection_t *conn, xqc_path_ctx_t *path, 
+int xqc_write_ping_to_packet(xqc_connection_t *conn, xqc_path_ctx_t *path,
     void *po_user_data, xqc_bool_t notify, xqc_ping_record_t *pr);
 
 uint64_t xqc_conn_close_wire_error_code(uint64_t err_code);
+int xqc_write_extension_frame_to_packet(xqc_connection_t *conn, xqc_packet_in_t *packet_in);
 
 int xqc_write_conn_close_to_packet(xqc_connection_t *conn, uint64_t err_code);
 

@@ -436,13 +436,11 @@ xqc_h3_request_get_stats(xqc_h3_request_t *h3_request)
     stats.fst_rpr_time = h3_request->fst_rpr_time;
     stats.last_rpr_time = h3_request->last_rpr_time;
     stats.is_fec_protected = h3_request->block_size_mode != XQC_SLIM_SIZE_REQ && h3_request->h3_stream->h3c->conn->conn_settings.fec_params.fec_encoder_scheme != 0 ? 1 : 0;
-    stats.block_size_mode = h3_request->block_size_mode;
-    stats.fec_blk_lack_num = h3_request->fec_blk_lack_num;
-    stats.fec_blk_lack_time = h3_request->fec_blk_lack_time;
-    stats.fec_req_delay_time = xqc_get_fec_fin_delay(stats.stream_fin_time, stats.last_rpr_time);
-    stats.recv_time_with_fec = h3_request->recv_time_with_fec;
-    stats.final_packet_time = h3_request->final_packet_time;
-    stats.stream_close_delay = h3_request->stream_close_delay;
+    if (h3_request->h3_stream->stream) {
+        stats.stream_id = (int) h3_request->h3_stream->stream->stream_id;
+        stats.out_of_order_count = h3_request->h3_stream->stream->stream_stats.out_of_order_count;
+        xqc_get_assembling_delay(h3_request->h3_stream->stream, stats.assembling_delay);
+    }
     xqc_h3_stream_get_path_info(h3_request->h3_stream);
     xqc_request_path_metrics_print(h3_request->h3_stream->h3c->conn,
                                    h3_request->h3_stream, &stats);
@@ -1072,6 +1070,55 @@ xqc_h3_request_closing(xqc_h3_request_t *h3r, xqc_int_t err)
     if (h3r->request_if->h3_request_closing_notify) {
         h3r->request_if->h3_request_closing_notify(h3r, err, h3r->user_data);
     }
+}
+
+void
+xqc_h3_request_set_stream_weight(xqc_h3_request_t *h3r,  double weight)
+{
+    if (h3r->h3_stream) {
+        xqc_stream_t *stream = h3r->h3_stream->stream;
+        if (stream) {
+            stream->stream_weight = weight / 1e3;
+        }
+    }
+}
+
+void
+xqc_h3_request_set_qoe_video_index(xqc_h3_request_t *h3r, int video_index)
+{
+    if (h3r && h3r->h3_stream && h3r->h3_stream->stream) {
+        xqc_stream_set_qoe_video_index(h3r->h3_stream->stream, video_index);
+    }
+}
+
+void
+xqc_h3_request_set_chorus_expected_time(xqc_h3_request_t *h3r,
+                                        uint64_t expected_time_us)
+{
+    if (h3r && h3r->h3_stream && h3r->h3_stream->stream) {
+        xqc_stream_set_chorus_expected_time(h3r->h3_stream->stream,
+                                            expected_time_us);
+    }
+}
+
+xqc_bool_t
+xqc_h3_request_qoe_video_is_head(xqc_h3_request_t *h3r)
+{
+    if (!h3r || !h3r->h3_stream || !h3r->h3_stream->stream) {
+        return XQC_TRUE;
+    }
+    return xqc_stream_qoe_video_is_head(h3r->h3_stream->stream);
+}
+
+void
+xqc_h3_request_qoe_defer_video_head_write(xqc_h3_request_t *h3r)
+{
+    if (!h3r || !h3r->h3_stream || !h3r->h3_stream->stream) {
+        return;
+    }
+
+    h3r->h3_stream->flags |= XQC_HTTP3_STREAM_NEED_WRITE_NOTIFY;
+    xqc_stream_qoe_defer_video_head_write(h3r->h3_stream->stream);
 }
 
 

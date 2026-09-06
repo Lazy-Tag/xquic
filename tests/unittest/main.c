@@ -158,6 +158,8 @@ main(int argc, char *argv[])
         || !CU_add_test(pSuite, "xqc_test_crypto", xqc_test_crypto)
         || !CU_add_test(pSuite, "xqc_test_hp_sample_boundary", xqc_test_hp_sample_boundary)
         || !CU_add_test(pSuite, "xqc_test_packet_encrypt_hp_sample_boundary", xqc_test_packet_encrypt_hp_sample_boundary)
+        || !CU_add_test(pSuite, "xqc_test_peer_data_owd", xqc_test_peer_data_owd)
+        || !CU_add_test(pSuite, "xqc_test_ack_path_measurement", xqc_test_ack_path_measurement)
         || !CU_add_test(pSuite, "xqc_test_empty_pkt", xqc_test_empty_pkt)
         || !CU_add_test(pSuite, "xqc_test_stateless_reset_parse_boundary", xqc_test_stateless_reset_parse_boundary)
         || !CU_add_test(pSuite, "xqc_test_coalesced_matching_dcid_processed",

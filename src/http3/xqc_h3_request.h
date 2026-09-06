@@ -115,5 +115,12 @@ void xqc_h3_request_stream_fin(xqc_h3_request_t *h3r);
 void xqc_h3_request_begin(xqc_h3_request_t *h3r);
 void xqc_h3_request_end(xqc_h3_request_t *h3r);
 void xqc_h3_request_closing(xqc_h3_request_t *h3r, xqc_int_t err);
+void xqc_h3_request_set_stream_weight(xqc_h3_request_t *h3r, double weight);
+void xqc_h3_request_set_qoe_video_index(xqc_h3_request_t *h3r,
+    int video_index);
+void xqc_h3_request_set_chorus_expected_time(xqc_h3_request_t *h3r,
+    uint64_t expected_time_us);
+xqc_bool_t xqc_h3_request_qoe_video_is_head(xqc_h3_request_t *h3r);
+void xqc_h3_request_qoe_defer_video_head_write(xqc_h3_request_t *h3r);
 
 #endif /* _XQC_H3_REQUEST_H_INCLUDED_ */

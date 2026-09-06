@@ -306,7 +306,7 @@ xqc_log_implement(xqc_log_t *log, xqc_log_type_t type, const char *func, const c
     va_end(args);
 
     if (p + 1 < last) {
-        /* may use printf("%s") outside, add '\0' and don't count into size */
+        /* Keep the callback buffer C-string compatible without counting NUL. */
         *p = '\0';
     }
 
@@ -375,7 +375,7 @@ xqc_qlog_implement(xqc_log_t *log, xqc_log_type_t type, const char *func, const 
     va_end(args);
 
     if (p + 1 < last) {
-        /* may use printf("%s") outside, add '\0' and don't count into size */
+        /* Keep the callback buffer C-string compatible without counting NUL. */
         *p = '\0';
     }
     /* EVENT_IMPORTANCE_SELECTED: event logs output with xqc_log via xqc_log_write_err callback */

@@ -4,8 +4,10 @@
 
 
 #include "src/transport/scheduler/xqc_scheduler_minrtt.h"
+#include "src/transport/scheduler/xqc_scheduler_ack_v1.h"
 #include "src/transport/scheduler/xqc_scheduler_common.h"
 #include "src/transport/xqc_send_ctl.h"
+#include "src/transport/xqc_stream.h"
 
 
 static size_t
@@ -23,19 +25,19 @@ xqc_minrtt_scheduler_init(void *scheduler, xqc_log_t *log, xqc_scheduler_params_
 xqc_path_ctx_t *
 xqc_minrtt_scheduler_get_path(void *scheduler,
     xqc_connection_t *conn, xqc_packet_out_t *packet_out, int check_cwnd, int reinject,
-    xqc_bool_t *cc_blocked)
+    xqc_bool_t *cc_blocked, xqc_path_ctx_t *specific_path)
 {
     xqc_path_ctx_t *best_path[XQC_PATH_CLASS_PERF_CLASS_SIZE];
     xqc_path_perf_class_t path_class;
 
     xqc_list_head_t *pos, *next;
     xqc_path_ctx_t *path;
-    xqc_send_ctl_t *send_ctl;
 
     /* min RTT */
     uint64_t path_srtt = 0;
     xqc_bool_t reached_cwnd_check = XQC_FALSE;
     xqc_bool_t path_can_send = XQC_FALSE;
+    xqc_bool_t bound_path_can_send = XQC_FALSE;
 
     for (path_class = XQC_PATH_CLASS_AVAILABLE_HIGH; 
          path_class < XQC_PATH_CLASS_PERF_CLASS_SIZE; 
@@ -77,6 +79,7 @@ xqc_minrtt_scheduler_get_path(void *scheduler,
         path_can_send = xqc_scheduler_check_path_can_send(path, packet_out, check_cwnd);
 
         if (!path_can_send) {
+            path->path_block_count++;
             goto skip_path;
         }
 
@@ -85,13 +88,16 @@ xqc_minrtt_scheduler_get_path(void *scheduler,
         }
 
         path_srtt = xqc_send_ctl_get_srtt(path->path_send_ctl);
-        
-        if (best_path[path_class] == NULL 
-            || path_srtt < best_path[path_class]->path_send_ctl->ctl_srtt)
-        {
-            best_path[path_class] = path;
+
+        if (specific_path == path) {
+            bound_path_can_send = XQC_TRUE;
         }
 
+         if (best_path[path_class] == NULL
+            || path_srtt < best_path[path_class]->path_send_ctl->ctl_srtt)
+         {
+             best_path[path_class] = path;
+         }
 skip_path:
         xqc_log(conn->log, XQC_LOG_DEBUG, 
                 "|path srtt|conn:%p|path_id:%ui|path_srtt:%ui|path_class:%d|"
@@ -103,6 +109,12 @@ skip_path:
                 best_path[path_class] ? best_path[path_class]->path_id : -1);
     }
 
+    if (specific_path != NULL) {
+        if (bound_path_can_send) {
+            return specific_path;
+        }
+        return NULL;
+    }
 
     for (path_class = XQC_PATH_CLASS_AVAILABLE_HIGH; 
          path_class < XQC_PATH_CLASS_PERF_CLASS_SIZE; 
@@ -127,4 +139,5 @@ const xqc_scheduler_callback_t xqc_minrtt_scheduler_cb = {
     .xqc_scheduler_size             = xqc_minrtt_scheduler_size,
     .xqc_scheduler_init             = xqc_minrtt_scheduler_init,
     .xqc_scheduler_get_path         = xqc_minrtt_scheduler_get_path,
+    .xqc_scheduler_get_ack_path     = xqc_scheduler_get_ack_path_v1,
 };

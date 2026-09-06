@@ -6,10 +6,66 @@
 #include "src/http3/xqc_h3_ctx.h"
 
 #include "src/transport/xqc_engine.h"
+#include "src/transport/xqc_packet.h"
+#include "src/transport/xqc_recv_record.h"
+#include "src/transport/xqc_send_ctl.h"
 #include "src/transport/xqc_stream.h"
 #include "src/transport/xqc_client.h"
-#include "src/transport/xqc_defs.h"
+static void
+xqc_h3_conn_mark_qoe_ack(xqc_connection_t *conn, uint64_t allocation_version)
+{
+    if (!conn || conn->conn_type != XQC_CONN_TYPE_CLIENT
+        || !(conn->conn_settings.qoe_ack_minrtt_schedule
+             || (conn->conn_settings.mp_ack_schedule
+                 && conn->conn_settings.mp_ack_on_any_path))
+        || !(conn->conn_flag & XQC_CONN_FLAG_CAN_SEND_1RTT))
+    {
+        return;
+    }
 
+    conn->conn_qoe_ack_minrtt_version = allocation_version;
+    conn->conn_qoe_ack_frequency_bypass = XQC_TRUE;
+
+    xqc_bool_t ack_pending = XQC_FALSE;
+    xqc_usec_t now = xqc_monotonic_timestamp();
+    xqc_list_head_t *pos, *next;
+    xqc_path_ctx_t *path;
+    xqc_list_for_each_safe(pos, next, &conn->conn_paths_list) {
+        path = xqc_list_entry(pos, xqc_path_ctx_t, path_list);
+        if (path->path_state != XQC_PATH_STATE_ACTIVE
+            || path->app_path_status == XQC_APP_PATH_STATUS_FROZEN)
+        {
+            continue;
+        }
+
+        if (path->path_flag & XQC_PATH_FLAG_SHOULD_ACK_01RTT) {
+            ack_pending = XQC_TRUE;
+            continue;
+        }
+
+        if (path->path_send_ctl->ctl_ack_eliciting_pkt[XQC_PNS_APP_DATA] == 0) {
+            continue;
+        }
+
+        /* Bypass ACK frequency once for every path with pending data. */
+        conn->conn_qoe_ack_frequency_bypass = XQC_TRUE;
+        xqc_maybe_should_ack(conn, path, path->path_pn_ctl,
+                             XQC_PNS_APP_DATA, 0, now);
+        if (path->path_flag & XQC_PATH_FLAG_SHOULD_ACK_01RTT) {
+            ack_pending = XQC_TRUE;
+        }
+    }
+
+    if (ack_pending) {
+        conn->conn_qoe_ack_frequency_bypass = XQC_FALSE;
+        xqc_engine_remove_wakeup_queue(conn->engine, conn);
+        if (xqc_engine_add_active_queue(conn->engine, conn) != XQC_OK) {
+            xqc_log(conn->log, XQC_LOG_ERROR,
+                    "|activate connection for QoE ACK failed|");
+        }
+        xqc_engine_wakeup_once(conn->engine);
+    }
+}
 
 const xqc_h3_conn_settings_t default_local_h3_conn_settings = {
     .max_pushes                     = 0,
@@ -944,6 +1000,34 @@ xqc_h3_conn_ping_acked_notify(xqc_connection_t *conn, const xqc_cid_t *cid, void
     }
 }
 
+void
+xqc_h3_conn_qoe_update_notify(xqc_connection_t *conn, void *conn_user_data, void *conn_proto_data)
+{
+    xqc_h3_conn_t *h3c = (xqc_h3_conn_t*)conn_proto_data;
+
+    if (h3c->h3_conn_callbacks.h3_qoe_update) {
+        xqc_log(conn->log, XQC_LOG_DEBUG, "|QoE update|");
+
+        h3c->h3_conn_callbacks.h3_qoe_update(h3c, h3c->user_data);
+    }
+}
+
+void
+xqc_h3_conn_update_qoe(xqc_h3_conn_t *h3_conn, xqc_conn_qoe_state_t qoe_state) {
+    if (!h3_conn || !h3_conn->conn) {
+        return;
+    }
+
+    uint64_t old_version = h3_conn->conn->conn_qoe_state.allocation_version;
+    h3_conn->conn->conn_qoe_state = qoe_state;
+
+    if (h3_conn->conn->conn_type == XQC_CONN_TYPE_CLIENT
+        && old_version != qoe_state.allocation_version)
+    {
+        xqc_h3_conn_mark_qoe_ack(h3_conn->conn, qoe_state.allocation_version);
+    }
+}
+
 
 /* HTTP/3 layer connection and streams callback over Transport-Layer */
 const xqc_conn_callbacks_t h3_conn_callbacks = {
@@ -951,4 +1035,5 @@ const xqc_conn_callbacks_t h3_conn_callbacks = {
     .conn_close_notify          = xqc_h3_conn_close_notify,
     .conn_handshake_finished    = xqc_h3_conn_handshake_finished,
     .conn_ping_acked            = xqc_h3_conn_ping_acked_notify,
+    .conn_qoe_update            = xqc_h3_conn_qoe_update_notify,
 };

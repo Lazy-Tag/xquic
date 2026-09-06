@@ -6,6 +6,9 @@
 #define _XQC_FRAME_PARSER_H_INCLUDED_
 
 #include <xquic/xquic_typedef.h>
+
+typedef struct xqc_fec_rpr_syb_s xqc_fec_rpr_syb_t;
+
 #include "src/transport/xqc_fec.h"
 #include "src/transport/xqc_frame.h"
 #include "src/transport/xqc_packet_in.h"
@@ -17,6 +20,7 @@
 #define XQC_DATAGRAM_LENGTH_FIELD_BYTES 2
 #define XQC_DATAGRAM_HEADER_BYTES (XQC_DATAGRAM_LENGTH_FIELD_BYTES + 1)
 
+#define XQC_TRANS_FRAME_EXTENSION                       0x00000032
 #define XQC_TRANS_FRAME_TYPE_MP_ACK0                    0x15228c00
 #define XQC_TRANS_FRAME_TYPE_MP_ACK1                    0x15228c01
 #define XQC_TRANS_FRAME_TYPE_MP_ABANDON                 0x15228c05
@@ -65,6 +69,14 @@ xqc_int_t xqc_parse_padding_frame(xqc_packet_in_t *packet_in, xqc_connection_t *
 ssize_t xqc_gen_ping_frame(xqc_packet_out_t *packet_out);
 
 xqc_int_t xqc_parse_ping_frame(xqc_packet_in_t *packet_in, xqc_connection_t *conn);
+
+ssize_t xqc_gen_extension_frame(xqc_connection_t *conn, xqc_packet_in_t *packet_in, xqc_packet_out_t *packet_out, xqc_usec_t generate_time);
+
+ssize_t xqc_gen_extension_frame_fields(xqc_packet_out_t *packet_out,
+    uint64_t path_id, xqc_packet_number_t path_ack_pkt_num,
+    xqc_usec_t generate_time, size_t frame_limit);
+
+xqc_int_t xqc_parse_extension_frame(xqc_packet_in_t *packet_in, xqc_connection_t *conn);
 
 ssize_t xqc_gen_ack_frame(xqc_connection_t *conn, xqc_packet_out_t *packet_out, xqc_usec_t now, int ack_delay_exponent,
     xqc_recv_record_t *recv_record, xqc_usec_t largest_pkt_recv_time, int *has_gap, xqc_packet_number_t *largest_ack);
@@ -144,7 +156,8 @@ ssize_t xqc_gen_ack_mp_frame(xqc_connection_t *conn, uint64_t path_id, xqc_packe
     int ack_delay_exponent, xqc_recv_record_t *recv_record, xqc_usec_t largest_pkt_recv_time, int *has_gap, xqc_packet_number_t *largest_ack);
 
 xqc_int_t xqc_parse_ack_mp_frame(xqc_packet_in_t *packet_in, xqc_connection_t *conn,
-    uint64_t *path_id, xqc_ack_info_t *ack_info);
+    uint64_t *path_id, xqc_ack_info_t *ack_info,
+    xqc_usec_t *peer_ack_timestamp);
 
 ssize_t xqc_gen_path_abandon_frame(xqc_connection_t *conn, 
     xqc_packet_out_t *packet_out, uint64_t path_id, uint64_t error_code);

@@ -295,6 +295,14 @@ typedef void (*xqc_handshake_finished_pt)(xqc_connection_t *conn, void *conn_use
 typedef void (*xqc_conn_ping_ack_notify_pt)(xqc_connection_t *conn, const xqc_cid_t *cid,
     void *ping_user_data, void *conn_user_data, void *conn_proto_data);
 
+
+/**
+ * @brief QoE update function.
+ *
+ */
+typedef void (*xqc_conn_update_qoe_pt)(xqc_connection_t *conn, void* conn_user_data,
+    void *conn_proto_data);
+
 /**
  * @brief cid update callback function.
  *
@@ -763,6 +771,10 @@ typedef struct xqc_conn_callbacks_s {
      */
     xqc_conn_ping_ack_notify_pt         conn_ping_acked;
 
+    /**
+     * update application QoE
+     */
+    xqc_conn_update_qoe_pt              conn_qoe_update;
 } xqc_conn_callbacks_t;
 
 
@@ -935,8 +947,14 @@ typedef enum {
 
 typedef enum {
     XQC_FEC_RANDOM_TBL  = 0,
-    XQC_FEC_BURST_TBL   = 1    
+    XQC_FEC_BURST_TBL   = 1,
 } xqc_fec_tbl_mode_e;
+
+typedef enum {
+    XQC_LINK_WIFI,
+    XQC_LINK_CELL,
+    XQC_LINK_ETHERNET,
+} xqc_path_type_t;
 
 /**
  * @brief FEC parameters on connection settings
@@ -1053,6 +1071,10 @@ typedef struct xqc_scheduler_callback_s {
 
     xqc_path_ctx_t * (*xqc_scheduler_get_path)(void *scheduler,
         xqc_connection_t *conn, xqc_packet_out_t *packet_out,
+        int check_cwnd, int reinject, xqc_bool_t *cc_blocked, xqc_path_ctx_t *specific_path);
+
+    xqc_path_ctx_t * (*xqc_scheduler_get_ack_path)(void *scheduler,
+        xqc_connection_t *conn, xqc_packet_out_t *packet_out,
         int check_cwnd, int reinject, xqc_bool_t *cc_blocked);
 
     void (*xqc_scheduler_handle_path_event)(void *scheduler, 
@@ -1067,6 +1089,8 @@ XQC_EXPORT_PUBLIC_API XQC_EXTERN const xqc_scheduler_callback_t xqc_minrtt_sched
 XQC_EXPORT_PUBLIC_API XQC_EXTERN const xqc_scheduler_callback_t xqc_backup_scheduler_cb;
 XQC_EXPORT_PUBLIC_API XQC_EXTERN const xqc_scheduler_callback_t xqc_backup_fec_scheduler_cb;
 XQC_EXPORT_PUBLIC_API XQC_EXTERN const xqc_scheduler_callback_t xqc_rap_scheduler_cb;
+XQC_EXPORT_PUBLIC_API XQC_EXTERN const xqc_scheduler_callback_t xqc_ecf_scheduler_cb;
+XQC_EXPORT_PUBLIC_API XQC_EXTERN const xqc_scheduler_callback_t xqc_chorus_scheduler_cb;
 #ifdef XQC_ENABLE_MP_INTEROP
 XQC_EXPORT_PUBLIC_API XQC_EXTERN const xqc_scheduler_callback_t xqc_interop_scheduler_cb;
 #endif
@@ -1094,6 +1118,7 @@ typedef struct xqc_reinj_ctl_callback_s {
 XQC_EXPORT_PUBLIC_API XQC_EXTERN const xqc_reinj_ctl_callback_t xqc_default_reinj_ctl_cb;
 XQC_EXPORT_PUBLIC_API XQC_EXTERN const xqc_reinj_ctl_callback_t xqc_deadline_reinj_ctl_cb;
 XQC_EXPORT_PUBLIC_API XQC_EXTERN const xqc_reinj_ctl_callback_t xqc_dgram_reinj_ctl_cb;
+XQC_EXPORT_PUBLIC_API XQC_EXTERN const xqc_reinj_ctl_callback_t xqc_chorus_reinj_ctl_cb;
 
 typedef struct xqc_fec_code_callback_s {
     void (*xqc_fec_init)(xqc_connection_t *conn);
@@ -1323,6 +1348,12 @@ typedef enum {
     XQC_FEC_02                  = 0x02,
 } xqc_fec_version_t;
 
+#define XQC_ACK_SCHEDULER_DEFAULT_K 0.2
+
+typedef struct {
+    double                  k;           /* ACK调度中OWD评分权重 */
+    double                  delta;       /* ACK调度中路径得分微调步长 */
+} xqc_ack_scheduler_param_t;
 
 /**
  * @brief structures of connection settings
@@ -1413,6 +1444,42 @@ typedef struct xqc_conn_settings_s {
      * paths according to the scheduler.
      */
     uint8_t                     mp_ack_on_any_path;
+
+    /**
+    * Setting mp_tack to reduce ack frequency
+    */
+    uint8_t                     mp_tack;
+
+    /**
+    * Setting mp_tack to schedule ack
+    */
+    uint8_t                     mp_ack_schedule;
+
+    /**
+     * Redundantly send ACK_MP carrying a changed QoE allocation version on
+     * both paths.
+     */
+    uint8_t                     qoe_ack_minrtt_schedule;
+
+    /**
+    * Setting max stream recv window
+    */
+    uint64_t                    mp_max_recv_window;
+
+    /**
+     * Setting mp_scheduler_t option:
+     */
+    int                         mp_scheduler_t;
+
+    /**
+     * Setting Extension frame frequency
+     */
+    uint64_t                    mp_extension_freq;
+
+    /**
+     * Setting params in Ack Scheduler
+     */
+    xqc_ack_scheduler_param_t   mp_ack_scheduler_params;
 
     /**
      * When sending a ping packet for connection keep-alive, we replicate the 
@@ -1533,24 +1600,20 @@ typedef struct xqc_conn_settings_s {
 
     uint64_t                    max_udp_payload_size;
 
-    /** 
-     * encode fec on connection level or stream level ?
-     * 0: (default) connection level
-     * 1: stream level, only be applied to MOQ
-     */
+    /** encode fec on connection level or stream level */
     xqc_fec_level_e             fec_level;
     uint64_t                    extended_ack_features;
     uint64_t                    max_receive_timestamps_per_ack;
     uint64_t                    receive_timestamps_exponent;
 
     uint8_t                     disable_pn_skipping;
-    
+
     /* The client can specify its own scid or dcid. Default: 0 */
     uint8_t                     specify_client_scid;
     uint8_t                     client_scid[XQC_MAX_CID_LEN];
     uint8_t                     specify_client_dcid;
     uint8_t                     client_dcid[XQC_MAX_CID_LEN];
-    
+
     uint64_t                    max_streams_bidi;
     uint64_t                    max_streams_uni;
 
@@ -1573,6 +1636,9 @@ typedef struct xqc_conn_settings_s {
      * Default: 0 (use internal default: 8MB)
      */
     size_t                      max_blocked_buf_per_conn;
+
+    /* 丢包范围 */
+    uint64_t                    lost_range;
 } xqc_conn_settings_t;
 
 
@@ -1585,10 +1651,11 @@ typedef enum {
     XQC_0RTT_REJECT     = 2,   
 } xqc_0rtt_flag_t;
 
-
+#define XQC_QOE_MAX_STREAM  8
 #define XQC_MAX_PATHS_COUNT 8
 #define XQC_CONN_INFO_LEN 400
-#define XQC_EXTERN_CONN_INFO_LEN 128
+#define XQC_EXTERN_CONN_INFO_LEN 512
+#define XQC_MAX_STREAM_CNT 64
 
 typedef struct xqc_path_metrics_s {
     uint64_t            path_id;
@@ -1606,6 +1673,7 @@ typedef struct xqc_path_metrics_s {
 
     uint64_t            path_srtt;
     uint8_t             path_app_status;
+    uint64_t            path_send_stream_pkt_num[XQC_MAX_STREAM_CNT];
 } xqc_path_metrics_t;
 
 /**
@@ -1667,6 +1735,7 @@ typedef struct xqc_conn_stats_s {
 
     uint32_t            fec_recover_pkt_cnt;
     xqc_usec_t          avg_close_time;
+    double              avg_allocation_ack_delay;
 } xqc_conn_stats_t;
 
 typedef struct xqc_conn_qos_stats_s {
@@ -1677,6 +1746,18 @@ typedef struct xqc_conn_qos_stats_s {
     /** initial value = 0 */
     uint64_t            inflight_bytes;
 } xqc_conn_qos_stats_t;
+
+typedef struct xqc_conn_qoe_state_s {
+    double      buffered_time;
+    uint64_t    stream_size;
+    uint64_t    allocation_version;
+
+    uint64_t    stream_ids[XQC_QOE_MAX_STREAM];
+    uint64_t    ratios[XQC_QOE_MAX_STREAM];
+
+    int         video_indices[XQC_QOE_MAX_STREAM];
+    int         chunk_indices[XQC_QOE_MAX_STREAM];
+}xqc_conn_qoe_state_t;
 
 /*************************************************************
  *  engine layer APIs
@@ -2211,7 +2292,7 @@ xqc_conn_qos_stats_t xqc_conn_get_qos_stats(xqc_engine_t *engine, const xqc_cid_
  * @return XQC_OK (0) when success, <0 for error
  */
 XQC_EXPORT_PUBLIC_API
-xqc_int_t xqc_conn_create_path(xqc_engine_t *engine,
+xqc_int_t xqc_conn_create_path(xqc_engine_t *engine, xqc_path_type_t path_type,
     const xqc_cid_t *cid, uint64_t *new_path_id,
     int path_status);
 
@@ -2324,6 +2405,9 @@ xqc_bool_t xqc_conn_should_clear_0rtt_ticket(xqc_int_t conn_err);
  */
 XQC_EXPORT_PUBLIC_API
 xqc_conn_settings_t xqc_conn_get_conn_settings_template(xqc_conn_settings_type_t settings_type);
+
+XQC_EXPORT_PUBLIC_API
+uint64_t xqc_get_bandwidth(xqc_connection_t *conn);
 
 #ifdef __cplusplus
 }

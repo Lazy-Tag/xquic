@@ -13,6 +13,7 @@
 #include "src/transport/xqc_timer.h"
 #include "src/transport/xqc_multipath.h"
 #include <math.h>
+#include <src/common/xqc_queue.h>
 
 #define XQC_kPacketThreshold                3
 #define XQC_kTimeThresholdShift             3
@@ -34,6 +35,8 @@
 #define XQC_DEFAULT_RECORD_INTERVAL         (100000)    /* 100ms record interval */
 #define XQC_DEFAULT_RTT_CHANGE_THRESHOLD    (50 * 1000) /* 50ms */
 #define XQC_DEFAULT_BW_CHANGE_THRESHOLD     (50)        /* percentage of bandwidth change */
+#define XQC_ACK_TIMESTAMP_QUEUE_MAX         256
+#define XQC_ACK_TIMESTAMP_QUEUE_MIN_TTL_US  (1000 * 1000)
 typedef struct {
     xqc_usec_t  last_record_time;     /* last periodic record time */
     xqc_usec_t  last_rtt_time;        /* last time the rtt was drastically changed */
@@ -72,6 +75,30 @@ typedef struct xqc_pn_ctl_s {
     xqc_usec_t                  ctl_next_skip_chance;
 
 } xqc_pn_ctl_t;
+
+typedef struct xqc_ack_timestamp_s {
+    xqc_pkt_num_space_t pns;
+    xqc_packet_number_t pkt_num;
+    xqc_usec_t      timestamp;
+    xqc_queue_t     queue;
+} xqc_ack_timestamp_t;
+
+/*
+ * Measurements used only by the ACK scheduler.  Keep them separate from the
+ * transport RTT estimator: extension-frame samples can be cross-path and must
+ * not drive congestion control or loss detection.
+ */
+typedef struct xqc_ack_path_measurement_s {
+    xqc_usec_t  latest_rtt;
+    xqc_usec_t  srtt;
+    xqc_usec_t  rttvar;
+    xqc_usec_t  min_rtt;
+    xqc_owd_t   smoothed_data_owd;
+    xqc_owd_t   min_data_owd;
+    xqc_owd_t   clock_offset;
+    xqc_usec_t  update_time;
+    uint32_t    sample_count;
+} xqc_ack_path_measurement_t;
 
 typedef struct xqc_send_ctl_s {
     xqc_connection_t            *ctl_conn;
@@ -144,6 +171,24 @@ typedef struct xqc_send_ctl_s {
     uint64_t                    ctl_app_bytes_send;
     uint64_t                    ctl_app_bytes_recv;
 
+    /* Server-side DS delivery-rate state, sampled after ACK processing. */
+    uint64_t                    ctl_peer_delivered;
+    xqc_usec_t                  ctl_peer_ack_timestamp;
+    uint64_t                    ctl_peer_delivery_rate;
+    xqc_usec_t                  ctl_peer_delivery_rate_update_time;
+    uint8_t                     ctl_peer_delivery_sampling;
+
+    /*
+     * Server-side forward OWD inferred from the ACK_MP timestamp of the
+     * packet that newly advances largest_acked.  Unlike SRTT-ACK_OWD, this
+     * keeps the two timestamps in one ACK event and therefore avoids
+     * subtracting independently smoothed signals.
+     */
+    xqc_owd_t                   ctl_peer_data_owd;
+    xqc_owd_t                   ctl_peer_min_data_owd;
+    xqc_usec_t                  ctl_peer_data_owd_update_time;
+    uint32_t                    ctl_peer_data_owd_sample_count;
+
     const
     xqc_cong_ctrl_callback_t    *ctl_cong_callback;
     void                        *ctl_cong;
@@ -171,6 +216,12 @@ typedef struct xqc_send_ctl_s {
 
     uint64_t                    ctl_ack_sent_cnt;
 
+    xqc_ack_path_measurement_t  ctl_ack_path_measurement;
+    xqc_queue_t                 ctl_ack_time_q;
+    uint32_t                    ctl_ack_time_q_count;
+
+    uint64_t                    ctl_lost_range;
+    uint64_t                    ctl_lost_cnt;
 } xqc_send_ctl_t;
 
 
@@ -204,6 +255,17 @@ void xqc_send_ctl_destroy(xqc_send_ctl_t *send_ctl);
 
 void xqc_send_ctl_reset(xqc_send_ctl_t *send_ctl);
 
+xqc_bool_t xqc_send_ctl_update_ack_path_measurement(
+    xqc_send_ctl_t *send_ctl, xqc_usec_t probe_rtt,
+    xqc_owd_t data_owd, xqc_usec_t now);
+
+int xqc_send_ctl_add_ack_timestamp(xqc_send_ctl_t *send_ctl,
+    xqc_pkt_num_space_t pns, xqc_packet_number_t pkt_num,
+    xqc_usec_t timestamp);
+
+xqc_bool_t xqc_send_ctl_take_ack_timestamp(xqc_send_ctl_t *send_ctl,
+    xqc_packet_number_t pkt_num, xqc_usec_t now, xqc_usec_t *timestamp);
+
 xqc_pn_ctl_t *xqc_pn_ctl_create(xqc_connection_t *conn);
 
 void xqc_pn_ctl_destroy(xqc_pn_ctl_t *pn_ctl);
@@ -228,7 +290,7 @@ void xqc_send_ctl_on_pns_discard(xqc_send_ctl_t *send_ctl, xqc_pkt_num_space_t p
 
 void xqc_send_ctl_on_packet_sent(xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc_packet_out_t *packet_out, xqc_usec_t now);
 
-int xqc_send_ctl_on_ack_received (xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc_send_queue_t *send_queue, xqc_ack_info_t *const ack_info, xqc_usec_t ack_recv_time, xqc_bool_t ack_on_same_path);
+int xqc_send_ctl_on_ack_received (xqc_send_ctl_t *send_ctl, xqc_pn_ctl_t *pn_ctl, xqc_send_queue_t *send_queue, xqc_ack_info_t *const ack_info, xqc_usec_t ack_recv_time, xqc_bool_t* ack_on_same_path);
 
 void xqc_send_ctl_on_dgram_received(xqc_send_ctl_t *send_ctl, size_t dgram_size);
 
@@ -287,6 +349,18 @@ xqc_packet_number_t xqc_send_ctl_get_pkt_num_gap(xqc_send_ctl_t *send_ctl, xqc_p
 
 /* bytes per second */
 uint64_t xqc_send_ctl_get_est_bw(xqc_send_ctl_t *send_ctl);
+void xqc_send_ctl_on_peer_ack_delivery_sample(xqc_send_ctl_t *send_ctl,
+    xqc_usec_t peer_ack_timestamp,
+    xqc_usec_t local_recv_timestamp);
+uint64_t xqc_send_ctl_get_peer_delivery_rate(xqc_send_ctl_t *send_ctl,
+    xqc_usec_t now);
+void xqc_send_ctl_on_peer_data_owd_sample(xqc_send_ctl_t *send_ctl,
+    xqc_usec_t peer_ack_timestamp,
+    xqc_usec_t largest_acked_sent_time,
+    xqc_usec_t ack_delay,
+    xqc_usec_t local_recv_timestamp);
+xqc_bool_t xqc_send_ctl_get_peer_data_owd(
+    const xqc_send_ctl_t *send_ctl, xqc_usec_t now, xqc_owd_t *data_owd);
 uint64_t xqc_send_ctl_get_pacing_rate(xqc_send_ctl_t *send_ctl);
 
 xqc_int_t xqc_send_ctl_detect_optimistic_ack_attack(xqc_send_ctl_t *send_ctl, 

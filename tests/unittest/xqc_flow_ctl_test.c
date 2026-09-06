@@ -29,7 +29,8 @@ xqc_test_flow_ctl_clamp_boundary(void)
 
     /* below the bound passes through unchanged */
     CU_ASSERT_EQUAL(xqc_clamp_to_max_flow_ctl(0), 0);
-    CU_ASSERT_EQUAL(xqc_clamp_to_max_flow_ctl(XQC_MAX_RECV_WINDOW), XQC_MAX_RECV_WINDOW);
+    CU_ASSERT_EQUAL(xqc_clamp_to_max_flow_ctl(XQC_DEFAULT_MAX_RECV_WINDOW),
+                    XQC_DEFAULT_MAX_RECV_WINDOW);
     CU_ASSERT_EQUAL(xqc_clamp_to_max_flow_ctl(XQC_MAX_FLOW_CONTROL_WINDOW - 1),
                     XQC_MAX_FLOW_CONTROL_WINDOW - 1);
 
@@ -65,7 +66,8 @@ xqc_test_stream_flow_ctl_clamp(void)
     /* the whole window has been consumed, so growth is due */
     stream->stream_flow_ctl.fc_max_stream_data_can_recv = XQC_TEST_FC_NEAR_LIMIT;
     stream->stream_data_in.next_read_offset = XQC_TEST_FC_NEAR_LIMIT;
-    stream->stream_flow_ctl.fc_stream_recv_window_size = XQC_MAX_RECV_WINDOW;
+    stream->stream_flow_ctl.fc_stream_recv_window_size
+        = XQC_DEFAULT_MAX_RECV_WINDOW;
 
     CU_ASSERT_EQUAL(xqc_stream_do_recv_flow_ctl(stream), XQC_OK);
 
@@ -92,21 +94,24 @@ xqc_test_conn_flow_ctl_clamp(void)
 
     /* leave the stream window fully free so only the connection level grows */
     stream->recv_rate_bytes_per_sec = 0;
-    stream->stream_flow_ctl.fc_stream_recv_window_size = XQC_MAX_RECV_WINDOW;
-    stream->stream_flow_ctl.fc_max_stream_data_can_recv = XQC_MAX_RECV_WINDOW;
+    stream->stream_flow_ctl.fc_stream_recv_window_size
+        = XQC_DEFAULT_MAX_RECV_WINDOW;
+    stream->stream_flow_ctl.fc_max_stream_data_can_recv
+        = XQC_DEFAULT_MAX_RECV_WINDOW;
     stream->stream_data_in.next_read_offset = 0;
 
     conn->conn_settings.recv_rate_bytes_per_sec = 0;
     conn->conn_flow_ctl.fc_last_window_update_time = 0;
     conn->conn_flow_ctl.fc_max_data_can_recv = XQC_TEST_FC_NEAR_LIMIT;
     conn->conn_flow_ctl.fc_data_read = XQC_TEST_FC_NEAR_LIMIT;
-    conn->conn_flow_ctl.fc_recv_windows_size = XQC_MAX_RECV_WINDOW;
+    conn->conn_flow_ctl.fc_recv_windows_size = XQC_DEFAULT_MAX_RECV_WINDOW;
 
     CU_ASSERT_EQUAL(xqc_stream_do_recv_flow_ctl(stream), XQC_OK);
 
     /* the stream level stayed put, so the assertion below observes the
        connection-level clamp on its own */
-    CU_ASSERT_EQUAL(stream->stream_flow_ctl.fc_max_stream_data_can_recv, XQC_MAX_RECV_WINDOW);
+    CU_ASSERT_EQUAL(stream->stream_flow_ctl.fc_max_stream_data_can_recv,
+                    XQC_DEFAULT_MAX_RECV_WINDOW);
     CU_ASSERT_EQUAL(conn->conn_flow_ctl.fc_max_data_can_recv, XQC_MAX_FLOW_CONTROL_WINDOW);
 
     xqc_engine_destroy(conn->engine);
@@ -133,9 +138,11 @@ xqc_test_flow_ctl_normal_no_clamp(void)
 
     stream->stream_flow_ctl.fc_max_stream_data_can_recv = 1024 * 1024;
     stream->stream_data_in.next_read_offset = 1024 * 1024;
-    stream->stream_flow_ctl.fc_stream_recv_window_size = XQC_MAX_RECV_WINDOW;
+    stream->stream_flow_ctl.fc_stream_recv_window_size
+        = XQC_DEFAULT_MAX_RECV_WINDOW;
 
-    expected = stream->stream_flow_ctl.fc_max_stream_data_can_recv + XQC_MAX_RECV_WINDOW;
+    expected = stream->stream_flow_ctl.fc_max_stream_data_can_recv
+               + XQC_DEFAULT_MAX_RECV_WINDOW;
 
     CU_ASSERT_EQUAL(xqc_stream_do_recv_flow_ctl(stream), XQC_OK);
 

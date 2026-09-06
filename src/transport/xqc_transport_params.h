@@ -67,7 +67,22 @@ typedef enum {
     XQC_TRANSPORT_PARAM_RETRY_SOURCE_CONNECTION_ID          = 0x0010,
     
     /* whether enable datagram reduncy */
-    XQC_TRANSPORT_PARAM_CLOSE_DGRAM_REDUNDANCY              = 0x0013,
+    XQC_TRANSPORT_PARAM_CLOSE_DGRAM_REDUNDANCY             = 0x0013,
+
+    XQC_TRANSPORT_PARAM_MP_ACK_SCHEDULE                    = 0x0014,
+    XQC_TRANSPORT_PARAM_MP_ATTACH_STREAM                   = 0x0015,
+    XQC_TRANSPORT_PARAM_MP_ENABLE_REINJECTION              = 0x0016,
+    XQC_TRANSPORT_PARAM_MP_EXTENSION_FREQ                  = 0x0017,
+#ifdef XQC_ENABLE_FEC
+    /* fec attributes' parser */
+    XQC_TRANSPORT_PARAM_FEC_VERSION_PARSER                  = 0x0016,
+    XQC_TRANSPORT_PARAM_FEC_ENCODER_SCHEMES_PARSER          = 0x0017,
+    XQC_TRANSPORT_PARAM_FEC_DECODER_SCHEMES_PARSER          = 0x0018,
+    XQC_TRANSPORT_PARAM_FEC_MAX_SYMBOL_NUM_PARSER           = 0x0019,
+#endif
+    /* upper limit of params defined in [Transport] */
+    XQC_TRANSPORT_PARAM_PROTOCOL_MAX,
+
 
     /* max datagram frame size */
     XQC_TRANSPORT_PARAM_MAX_DATAGRAM_FRAME_SIZE             = 0x0020,
@@ -183,20 +198,18 @@ typedef struct {
 
     xqc_dgram_red_setting_e close_dgram_redundancy;
     uint64_t                enable_pmtud;
-    
-    /* 
+
+    /*
      * draft-smith-quic-receive-ts-01: QUIC Extended Acknowledgement for Reporting Packet Receive Timestamps
-     * extended_ack_features: a bit-wise value indicates which optional fields are included.
-     *       Bit 0 indicates whether ECN count fields are included in the frame.
-     *       Bit 1 indicates whether Receive Timestamps are included in the frame.
-     *
-     * max_receive_timestamps_per_ack: max number of timestamps in a extended ack frame. 
-     * ack_receive_timestamps: all time delta values are decoded by mulitplying the 
-     *     value in the field by 2 to the power of the receive_timestamps_exponent.
-    */
-    uint64_t                 extended_ack_features;
-    uint64_t                 max_receive_timestamps_per_ack;
-    uint64_t                 receive_timestamps_exponent;
+     */
+    uint64_t                extended_ack_features;
+    uint64_t                max_receive_timestamps_per_ack;
+    uint64_t                receive_timestamps_exponent;
+
+    uint64_t                mp_ack_schedule;
+    uint64_t                mp_scheduler_t;
+    uint64_t                mp_enable_reinjection;
+    uint64_t                mp_extension_freq;
 } xqc_transport_params_t;
 
 /**

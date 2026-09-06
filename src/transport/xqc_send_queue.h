@@ -9,6 +9,12 @@
 #define XQC_SNDQ_RELEASE_ENOUGH_SPACE_TH     10  /* 1 / 10*/
 #define XQC_SNDQ_MAX_UNACK_PACKETS_LIMIT     (100 * 1000) /* limit unack packets to avoid ddos attack */
 
+typedef struct {
+    xqc_bool_t                  valid;
+    xqc_pkt_type_t              pkt_type;
+    xqc_packet_number_t         ack_pkt_num;
+} xqc_pending_extension_t;
+
 typedef struct xqc_send_queue_s {
 
     xqc_connection_t           *sndq_conn;
@@ -28,6 +34,8 @@ typedef struct xqc_send_queue_s {
     uint64_t                    sndq_packets_used_bytes;
     uint64_t                    sndq_packets_free;
     uint64_t                    sndq_packets_used_max;
+
+    xqc_pending_extension_t     sndq_pending_extensions[XQC_MAX_PATHS_COUNT];
 
     xqc_bool_t                  sndq_full;
 
@@ -60,7 +68,7 @@ void xqc_send_queue_pre_destroy_packets_list(xqc_send_queue_t *send_queue, xqc_l
 
 xqc_packet_out_t *xqc_send_queue_get_packet_out(xqc_send_queue_t *send_queue, unsigned need, xqc_pkt_type_t pkt_type);
 xqc_packet_out_t *xqc_send_queue_get_packet_out_for_stream(xqc_send_queue_t *send_queue, unsigned need, xqc_pkt_type_t pkt_type,
-    xqc_stream_t *stream);
+    xqc_stream_t *stream, xqc_list_head_t *head);
 int xqc_send_queue_out_queue_empty(xqc_send_queue_t *send_queue);
 
 
@@ -101,7 +109,3 @@ void xqc_send_queue_drop_stream_frame_packets(xqc_connection_t *conn, xqc_stream
 
 
 #endif /* _XQC_SEND_QUEUE_H_INCLUDED_ */
-
-
-
-

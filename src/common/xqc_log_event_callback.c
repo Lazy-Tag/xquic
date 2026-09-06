@@ -493,7 +493,7 @@ xqc_log_TRA_FRAMES_PROCESSED_callback(xqc_log_t *log, const char *func, ...)
     case XQC_FRAME_ACK_MP:
     case XQC_FRAME_PATH_ABANDON:
     case XQC_FRAME_PATH_STATUS:
-    case XQC_FRAME_Extension:
+    case XQC_FRAME_EXTENSION:
         break;
 
     default:

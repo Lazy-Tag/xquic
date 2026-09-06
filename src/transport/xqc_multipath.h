@@ -13,7 +13,12 @@
 #include "src/common/xqc_common.h"
 #include "src/transport/xqc_packet.h"
 #include "src/transport/xqc_recv_record.h"
+#include "src/transport/xqc_recv_timestamps_info.h"
 #include "src/transport/xqc_frame_parser.h"
+
+#ifndef XQC_PATH_CHALLENGE_DATA_LEN
+#define XQC_PATH_CHALLENGE_DATA_LEN 8
+#endif
 
 
 /* enable multipath */
@@ -72,6 +77,7 @@ typedef enum {
     XQC_PATH_SPECIFIED_BY_KAP       = 1 << 5,  /* Keepalive Probe */
     XQC_PATH_SPECIFIED_BY_PQP       = 1 << 6,  /* Path Quality Probe */
     XQC_PATH_SPECIFIED_BY_FEC       = 1 << 7,  /* FEC repair symbol */
+    XQC_PATH_SPECIFIED_BY_EXTENSION = 1 << 8,  /* EXTENSION Frame */
 } xqc_path_specified_flag_t;
 
 typedef enum {
@@ -151,9 +157,26 @@ struct xqc_path_ctx_s {
     size_t              curr_pkt_out_size;
     size_t              path_max_pkt_out_size;
 
-    /* 
-     * Record pkt receive timestamp info. Null if local 
-     * conn_setting.extended_ack_features & XQC_ACK_EXT_FEATURE_BIT_RECV_TS == 0
+    /* 路径链路类别 */
+    xqc_path_type_t     path_type;
+
+    /* 作为原始路径，没有从该路径上发送ACK的次数（ACK从原始路径上回复助于发送端探测RTT） */
+    uint32_t            path_skip_sent_ack;
+
+    uint64_t            path_bandwidth;
+    uint64_t            path_last_bandwidth;
+    uint64_t            path_max_bandwidth;
+    uint64_t            path_recv_or_send_for_bw_calc;
+    uint64_t            path_last_interval;
+    uint64_t            path_block_count;
+
+    xqc_bool_t          path_recv_ext_frame;
+    xqc_usec_t          path_ack_owd;
+    xqc_usec_t          path_last_recv_time;
+    uint64_t            path_ack_mp_recv_count;
+
+    /*
+     * Record packet receive timestamp info. Null if receive timestamps are not negotiated.
      */
     xqc_recv_timestamps_info_t *recv_ts_info;
 };
@@ -263,5 +286,3 @@ double xqc_path_recent_loss_rate(xqc_path_ctx_t *path);
 double xqc_conn_recent_loss_rate(xqc_connection_t *conn);
 
 #endif /* XQC_MULTIPATH_H */
-
-

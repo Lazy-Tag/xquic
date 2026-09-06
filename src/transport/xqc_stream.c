@@ -6,6 +6,7 @@
 #include "src/common/xqc_id_hash.h"
 #include "src/transport/xqc_conn.h"
 #include "src/transport/xqc_stream.h"
+
 #include "src/transport/xqc_packet_parser.h"
 #include "src/transport/xqc_frame_parser.h"
 #include "src/transport/xqc_packet_out.h"
@@ -17,6 +18,311 @@
 #include "src/transport/xqc_pacing.h"
 #include "src/tls/xqc_tls.h"
 #include "src/transport/xqc_fec.h"
+
+static uint64_t
+xqc_stream_qoe_state_size(const xqc_conn_qoe_state_t *qoe_state)
+{
+    if (qoe_state->stream_size > XQC_QOE_MAX_STREAM) {
+        return XQC_QOE_MAX_STREAM;
+    }
+
+    return qoe_state->stream_size;
+}
+
+static xqc_bool_t
+xqc_stream_qoe_find_ratio(xqc_connection_t *conn, xqc_stream_id_t stream_id,
+    double *ratio)
+{
+    xqc_conn_qoe_state_t *qoe_state = &conn->conn_qoe_state;
+    uint64_t stream_size = xqc_stream_qoe_state_size(qoe_state);
+
+    for (uint64_t i = 0; i < stream_size; ++i) {
+        if (qoe_state->stream_ids[i] == stream_id) {
+            if (ratio) {
+                *ratio = (double)qoe_state->ratios[i] / 1e3;
+            }
+            return XQC_TRUE;
+        }
+    }
+
+    if (ratio) {
+        *ratio = 0.0;
+    }
+    return XQC_FALSE;
+}
+
+static xqc_bool_t
+xqc_stream_qoe_is_video_mode(xqc_connection_t *conn)
+{
+    if (!conn || conn->conn_type != XQC_CONN_TYPE_SERVER) {
+        return XQC_FALSE;
+    }
+
+    xqc_list_head_t *pos, *next;
+    xqc_stream_t *stream;
+    xqc_list_for_each_safe(pos, next, &conn->conn_all_streams) {
+        stream = xqc_list_entry(pos, xqc_stream_t, all_stream_list);
+        if (stream && !xqc_get_stream_type(stream->stream_id)
+            && !stream->stream_sent_fin
+            && stream->qoe_video_index >= 0)
+        {
+            return XQC_TRUE;
+        }
+    }
+
+    return XQC_FALSE;
+}
+
+static xqc_bool_t
+xqc_stream_qoe_find_video_ratio(xqc_connection_t *conn, int video_index,
+    double *ratio)
+{
+    if (ratio) {
+        *ratio = 0.0;
+    }
+    if (!conn || video_index < 0) {
+        return XQC_FALSE;
+    }
+
+    xqc_conn_qoe_state_t *qoe_state = &conn->conn_qoe_state;
+    uint64_t stream_size = xqc_stream_qoe_state_size(qoe_state);
+    for (uint64_t i = 0; i < stream_size; ++i) {
+        if ((int)qoe_state->stream_ids[i] == video_index) {
+            if (ratio) {
+                *ratio = (double)qoe_state->ratios[i] / 1e3;
+            }
+            return XQC_TRUE;
+        }
+    }
+
+    return XQC_FALSE;
+}
+
+static xqc_bool_t
+xqc_stream_qoe_is_data_available(const xqc_stream_t *stream)
+{
+    return stream
+           && !xqc_get_stream_type(stream->stream_id)
+           && !stream->stream_sent_fin;
+}
+
+void
+xqc_stream_set_qoe_video_index(xqc_stream_t *stream, int video_index)
+{
+    if (!stream) return;
+    stream->qoe_video_index = video_index >= 0 ? video_index : -1;
+}
+
+void
+xqc_stream_set_chorus_expected_time(xqc_stream_t *stream,
+                                    uint64_t expected_time_us)
+{
+    if (!stream) return;
+    stream->chorus_expected_transmission_time_us = expected_time_us;
+    stream->chorus_request_received_time_us = xqc_monotonic_timestamp();
+}
+
+xqc_bool_t
+xqc_stream_qoe_video_is_head(xqc_stream_t *stream)
+{
+    if (!stream || !stream->stream_conn || stream->qoe_video_index < 0) {
+        return XQC_TRUE;
+    }
+
+    xqc_connection_t *conn = stream->stream_conn;
+    xqc_list_head_t *pos, *next;
+    xqc_stream_t *other;
+    xqc_list_for_each_safe(pos, next, &conn->conn_all_streams) {
+        other = xqc_list_entry(pos, xqc_stream_t, all_stream_list);
+        if (other == stream || other->qoe_video_index != stream->qoe_video_index
+            || !xqc_stream_qoe_is_data_available(other))
+        {
+            continue;
+        }
+
+        if (other->stream_stats.create_time < stream->stream_stats.create_time
+            || (other->stream_stats.create_time == stream->stream_stats.create_time
+                && other->stream_id < stream->stream_id))
+        {
+            return XQC_FALSE;
+        }
+    }
+
+    return XQC_TRUE;
+}
+
+void
+xqc_stream_qoe_defer_video_head_write(xqc_stream_t *stream)
+{
+    if (!stream || stream->qoe_video_index < 0) return;
+    stream->qoe_video_head_deferred = XQC_TRUE;
+}
+
+void
+xqc_stream_qoe_wakeup_next_video_head(xqc_stream_t *stream)
+{
+    if (!stream || !stream->stream_conn || stream->qoe_video_index < 0) return;
+
+    xqc_connection_t *conn = stream->stream_conn;
+    xqc_stream_t *best = NULL;
+    xqc_list_head_t *pos, *next;
+    xqc_stream_t *other;
+    xqc_list_for_each_safe(pos, next, &conn->conn_all_streams) {
+        other = xqc_list_entry(pos, xqc_stream_t, all_stream_list);
+        if (!other || other == stream
+            || other->qoe_video_index != stream->qoe_video_index
+            || !other->qoe_video_head_deferred
+            || !xqc_stream_qoe_is_data_available(other)
+            || !xqc_stream_qoe_video_is_head(other))
+        {
+            continue;
+        }
+
+        if (!best
+            || other->stream_stats.create_time < best->stream_stats.create_time
+            || (other->stream_stats.create_time == best->stream_stats.create_time
+                && other->stream_id < best->stream_id))
+        {
+            best = other;
+        }
+    }
+
+    if (!best) return;
+
+    best->qoe_video_head_deferred = XQC_FALSE;
+    xqc_stream_ready_to_write(best);
+}
+
+static xqc_bool_t
+xqc_stream_qoe_has_residual_weight(xqc_stream_t *stream)
+{
+    if (!stream || !stream->stream_conn) {
+        return XQC_FALSE;
+    }
+
+    xqc_connection_t *conn = stream->stream_conn;
+    double ratio = 0.0;
+    if (xqc_stream_qoe_find_ratio(conn, stream->stream_id, &ratio)) {
+        return XQC_FALSE;
+    }
+
+    xqc_conn_qoe_state_t *qoe_state = &conn->conn_qoe_state;
+    uint64_t stream_size = xqc_stream_qoe_state_size(qoe_state);
+    double assigned_sum = 0.0;
+
+    for (uint64_t i = 0; i < stream_size; ++i) {
+        xqc_stream_t *assigned =
+            xqc_find_stream_by_id(qoe_state->stream_ids[i],
+                                  conn->streams_hash);
+        if (!xqc_stream_qoe_is_data_available(assigned)) {
+            continue;
+        }
+
+        double weight = (double)qoe_state->ratios[i] / 1e3;
+        if (!(weight > 0.0)) {
+            continue;
+        }
+        assigned_sum += weight > 1.0 ? 1.0 : weight;
+    }
+
+    return assigned_sum < 1.0 - XQC_QOE_EPS ? XQC_TRUE : XQC_FALSE;
+}
+
+static xqc_bool_t
+xqc_stream_qoe_has_positive_stream(xqc_connection_t *conn)
+{
+    xqc_conn_qoe_state_t *qoe_state = &conn->conn_qoe_state;
+    uint64_t stream_size = xqc_stream_qoe_state_size(qoe_state);
+
+    if (xqc_stream_qoe_is_video_mode(conn)) {
+        xqc_list_head_t *pos, *next;
+        xqc_stream_t *stream;
+        xqc_list_for_each_safe(pos, next, &conn->conn_all_streams) {
+            stream = xqc_list_entry(pos, xqc_stream_t, all_stream_list);
+            if (!xqc_stream_qoe_is_data_available(stream)
+                || stream->qoe_video_index < 0
+                || !xqc_stream_qoe_video_is_head(stream))
+            {
+                continue;
+            }
+
+            double ratio = 0.0;
+            if (xqc_stream_qoe_find_video_ratio(
+                    conn, stream->qoe_video_index, &ratio)
+                && ratio > XQC_QOE_EPS)
+            {
+                return XQC_TRUE;
+            }
+        }
+        return XQC_FALSE;
+    }
+
+    for (uint64_t i = 0; i < stream_size; ++i) {
+        if (qoe_state->ratios[i] == 0) {
+            continue;
+        }
+
+        xqc_stream_t *stream =
+            xqc_find_stream_by_id(qoe_state->stream_ids[i], conn->streams_hash);
+        if (stream && !xqc_get_stream_type(stream->stream_id)
+            && !stream->stream_sent_fin)
+        {
+            return XQC_TRUE;
+        }
+    }
+
+    return XQC_FALSE;
+}
+
+static xqc_bool_t
+xqc_stream_qoe_can_write_under_pressure(xqc_stream_t *stream)
+{
+    xqc_connection_t *conn = stream->stream_conn;
+    if (conn->conn_type != XQC_CONN_TYPE_SERVER
+        || xqc_get_stream_type(stream->stream_id))
+    {
+        return XQC_TRUE;
+    }
+
+    if (stream->qoe_video_index >= 0
+        && !xqc_stream_qoe_video_is_head(stream))
+    {
+        return XQC_FALSE;
+    }
+
+    if (conn->conn_qoe_state.stream_size == 0) {
+        return XQC_TRUE;
+    }
+
+    if (conn->conn_send_queue->sndq_packets_used
+        < conn->conn_send_queue->sndq_packets_used_max / 2)
+    {
+        return XQC_TRUE;
+    }
+
+    if (!xqc_stream_qoe_has_positive_stream(conn)) {
+        return XQC_TRUE;
+    }
+
+    if (xqc_stream_qoe_is_video_mode(conn)) {
+        double ratio = 0.0;
+        if (stream->qoe_video_index >= 0
+            && xqc_stream_qoe_find_video_ratio(
+                   conn, stream->qoe_video_index, &ratio))
+        {
+            return ratio > XQC_QOE_EPS ? XQC_TRUE : XQC_FALSE;
+        }
+        return XQC_FALSE;
+    }
+
+    double ratio = 0.0;
+    if (xqc_stream_qoe_find_ratio(conn, stream->stream_id, &ratio)) {
+        return ratio > XQC_QOE_EPS ? XQC_TRUE : XQC_FALSE;
+    }
+
+    return xqc_stream_qoe_has_residual_weight(stream);
+}
+
 
 static xqc_stream_id_t
 xqc_gen_stream_id(xqc_connection_t *conn, xqc_stream_type_t type)
@@ -143,6 +449,9 @@ xqc_stream_maybe_need_close(xqc_stream_t *stream)
         xqc_log(stream->stream_conn->log, XQC_LOG_DEBUG, "|stream_id:%ui|stream_type:%d|", stream->stream_id, stream->stream_type);
         stream->stream_flag |= XQC_STREAM_FLAG_NEED_CLOSE;
         xqc_usec_t now = xqc_monotonic_timestamp();
+
+        xqc_stream_id_t stream_id = stream->stream_id;
+
         if (stream->stream_stats.close_time == 0) {
             stream->stream_stats.close_time = now;
         }
@@ -150,6 +459,7 @@ xqc_stream_maybe_need_close(xqc_stream_t *stream)
         xqc_timer_manager_t *timer_manager = &stream->stream_conn->conn_timer_manager;
         xqc_usec_t pto = xqc_conn_get_max_pto(stream->stream_conn);
         xqc_usec_t new_expire = now + 3 * pto;
+
         if ((timer_manager->timer[XQC_TIMER_STREAM_CLOSE].timer_is_set 
             && new_expire < timer_manager->timer[XQC_TIMER_STREAM_CLOSE].expire_time) 
             || !timer_manager->timer[XQC_TIMER_STREAM_CLOSE].timer_is_set)
@@ -356,6 +666,14 @@ xqc_stream_do_send_flow_ctl(xqc_stream_t *stream)
                 stream->stream_conn->conn_flow_ctl.fc_max_data_can_send);
 
         stream->stream_conn->conn_flag |= XQC_CONN_FLAG_DATA_BLOCKED;
+        xqc_list_head_t *pos, *next;
+        xqc_stream_t *write_stream;
+        xqc_list_for_each_safe(pos, next, &stream->stream_conn->conn_write_streams) {
+            write_stream = xqc_list_entry(pos, xqc_stream_t, write_stream_list);
+            if (!write_stream->stream_last_blocked_ts) {
+                write_stream->stream_last_blocked_ts = xqc_monotonic_timestamp();
+            }
+        }
         xqc_write_data_blocked_to_packet(stream->stream_conn, stream->stream_conn->conn_flow_ctl.fc_max_data_can_send);
         ret = -XQC_ECONN_BLOCKED;
     }
@@ -366,6 +684,9 @@ xqc_stream_do_send_flow_ctl(xqc_stream_t *stream)
                 stream->stream_flow_ctl.fc_max_stream_data_can_send);
 
         stream->stream_flag |= XQC_STREAM_FLAG_DATA_BLOCKED;
+        if (!stream->stream_last_blocked_ts) {
+            stream->stream_last_blocked_ts = xqc_monotonic_timestamp();
+        }
         xqc_write_stream_data_blocked_to_packet(stream->stream_conn, stream->stream_id,
                                                 stream->stream_flow_ctl.fc_max_stream_data_can_send);
         ret = -XQC_ESTREAM_BLOCKED;
@@ -394,7 +715,7 @@ xqc_stream_do_recv_flow_ctl(xqc_stream_t *stream)
                 && (now - stream->stream_flow_ctl.fc_last_window_update_time < 2 * min_srtt)) 
             {
                 stream->stream_flow_ctl.fc_stream_recv_window_size
-                        = xqc_min(stream->stream_flow_ctl.fc_stream_recv_window_size * 2, XQC_MAX_RECV_WINDOW);
+                        = xqc_min(stream->stream_flow_ctl.fc_stream_recv_window_size * 2, conn->conn_settings.mp_max_recv_window);
             }
 
         } else {
@@ -406,7 +727,7 @@ xqc_stream_do_recv_flow_ctl(xqc_stream_t *stream)
             old_fc_win = stream->stream_flow_ctl.fc_stream_recv_window_size;
             stream->stream_flow_ctl.fc_stream_recv_window_size = stream->recv_rate_bytes_per_sec * max_srtt / 1000000;
             stream->stream_flow_ctl.fc_stream_recv_window_size = xqc_max(conn->conn_settings.init_recv_window, stream->stream_flow_ctl.fc_stream_recv_window_size);
-            stream->stream_flow_ctl.fc_stream_recv_window_size = xqc_min(XQC_MAX_RECV_WINDOW, stream->stream_flow_ctl.fc_stream_recv_window_size);
+            stream->stream_flow_ctl.fc_stream_recv_window_size = xqc_min(conn->conn_settings.mp_max_recv_window, stream->stream_flow_ctl.fc_stream_recv_window_size);
             xqc_log(conn->log, XQC_LOG_DEBUG, 
                     "|stream_level|fc_win_update|old_fc_win:%ui|fc_win:%ui|", 
                     old_fc_win, stream->stream_flow_ctl.fc_stream_recv_window_size);
@@ -436,7 +757,7 @@ xqc_stream_do_recv_flow_ctl(xqc_stream_t *stream)
                 && (now - conn->conn_flow_ctl.fc_last_window_update_time < 2 * min_srtt))
             {
                 conn->conn_flow_ctl.fc_recv_windows_size
-                        = xqc_min(conn->conn_flow_ctl.fc_recv_windows_size * 2, XQC_MAX_RECV_WINDOW);
+                        = xqc_min(conn->conn_flow_ctl.fc_recv_windows_size * 2, conn->conn_settings.mp_max_recv_window);
             }
 
             if (conn->conn_flow_ctl.fc_recv_windows_size < 1.5 * stream->stream_flow_ctl.fc_stream_recv_window_size) {
@@ -452,7 +773,7 @@ xqc_stream_do_recv_flow_ctl(xqc_stream_t *stream)
             old_fc_win = conn->conn_flow_ctl.fc_recv_windows_size;
             conn->conn_flow_ctl.fc_recv_windows_size = conn->conn_settings.recv_rate_bytes_per_sec * max_srtt / 1000000;
             conn->conn_flow_ctl.fc_recv_windows_size = xqc_max(XQC_MIN_RECV_WINDOW, conn->conn_flow_ctl.fc_recv_windows_size);
-            conn->conn_flow_ctl.fc_recv_windows_size = xqc_min(XQC_MAX_RECV_WINDOW, conn->conn_flow_ctl.fc_recv_windows_size);
+            conn->conn_flow_ctl.fc_recv_windows_size = xqc_min(conn->conn_settings.mp_max_recv_window, conn->conn_flow_ctl.fc_recv_windows_size);
             xqc_log(conn->log, XQC_LOG_DEBUG, 
                     "|conn_level|fc_win_update|old_fc_win:%ui|fc_win:%ui|", 
                     old_fc_win, conn->conn_flow_ctl.fc_recv_windows_size);
@@ -586,12 +907,14 @@ xqc_stream_create_with_direction(xqc_connection_t *conn,
                                        NULL, user_data);
 }
 
-
 xqc_stream_t *
 xqc_create_stream_with_conn(xqc_connection_t *conn, xqc_stream_id_t stream_id,
     xqc_stream_type_t stream_type, xqc_stream_settings_t *settings, void *user_data)
 {
     xqc_int_t   ret;
+    xqc_list_head_t *pos, *next;
+    xqc_path_ctx_t *path;
+    uint64_t path_id = 0, min_attached = 0xff;
 
     if (conn->conn_state >= XQC_CONN_STATE_CLOSING) {
         xqc_log(conn->log, XQC_LOG_ERROR, "|conn closing, cannot create stream|type:%d|state:%d|flag:%s|",
@@ -622,6 +945,10 @@ xqc_create_stream_with_conn(xqc_connection_t *conn, xqc_stream_id_t stream_id,
     stream->stream_refcnt = 0;
     xqc_memset(&stream->stream_stats, 0, sizeof(stream->stream_stats));
     stream->stream_stats.create_time = xqc_monotonic_timestamp();
+    stream->stream_blocked_time = 0;
+    stream->stream_last_blocked_ts = 0;
+    stream->qoe_video_index = -1;
+    stream->qoe_video_head_deferred = XQC_FALSE;
 
     xqc_memset(&stream->paths_info, 0, sizeof(stream->paths_info));
     for (int i = 0; i < XQC_MAX_PATHS_COUNT; ++i) {
@@ -672,6 +999,16 @@ xqc_create_stream_with_conn(xqc_connection_t *conn, xqc_stream_id_t stream_id,
             stream->stream_flag |= XQC_STREAM_FLAG_DISCARDED;
         }
     }
+
+    if (!xqc_get_stream_type(stream->stream_id)) {
+        conn->active_data_stream_num++;
+        stream->stream_sent_fin = XQC_FALSE;
+        stream->stream_stats.lost_count = 0;
+    }
+
+    xqc_init_list_head(&stream->stream_send_queue);
+    xqc_init_list_head(&stream->stream_submit_delay_list);
+
     return stream;
 
 error:
@@ -800,6 +1137,11 @@ xqc_destroy_stream(xqc_stream_t *stream)
     xqc_destroy_frame_list(&stream->stream_data_in.frames_tailq);
 
     xqc_destroy_write_buff_list(&stream->stream_write_buff_list.write_buff_list);
+
+    xqc_free(stream->stream_path_send_seq);
+    stream->stream_path_send_seq = NULL;
+    stream->stream_path_send_seq_len = 0;
+    stream->stream_path_send_seq_cap = 0;
 
     int ret = xqc_id_hash_delete(stream->stream_conn->streams_hash, stream->stream_id);
     if (ret != XQC_OK) {
@@ -1064,7 +1406,7 @@ xqc_stream_update_settings(xqc_stream_t *stream,
             old_fc_win = stream->stream_flow_ctl.fc_stream_recv_window_size;
             stream->stream_flow_ctl.fc_stream_recv_window_size = stream->recv_rate_bytes_per_sec * max_srtt / 1000000;
             stream->stream_flow_ctl.fc_stream_recv_window_size = xqc_max(conn->conn_settings.init_recv_window, stream->stream_flow_ctl.fc_stream_recv_window_size);
-            stream->stream_flow_ctl.fc_stream_recv_window_size = xqc_min(XQC_MAX_RECV_WINDOW, stream->stream_flow_ctl.fc_stream_recv_window_size);
+            stream->stream_flow_ctl.fc_stream_recv_window_size = xqc_min(conn->conn_settings.mp_max_recv_window, stream->stream_flow_ctl.fc_stream_recv_window_size);
             xqc_log(conn->log, XQC_LOG_DEBUG, 
                     "|fc_win_update|old_fc_win:%ui|fc_win:%ui|", 
                     old_fc_win, stream->stream_flow_ctl.fc_stream_recv_window_size);
@@ -1147,7 +1489,7 @@ xqc_read_crypto_stream(xqc_stream_t *stream)
 int 
 xqc_crypto_stream_on_read(xqc_stream_t *stream, void *user_data)
 {
-    XQC_DEBUG_PRINT
+    XQC_DEBUG_PRINT(stream->stream_conn->log);
     xqc_encrypt_level_t encrypt_level = stream->stream_encrypt_level;
     xqc_conn_state_t cur_state = stream->stream_conn->conn_state;
     xqc_conn_state_t next_state;
@@ -1288,7 +1630,7 @@ xqc_crypto_stream_send(xqc_stream_t *stream,
 xqc_int_t
 xqc_crypto_stream_on_write(xqc_stream_t *stream, void *user_data)
 {
-    XQC_DEBUG_PRINT
+    XQC_DEBUG_PRINT(stream->stream_conn->log);
     xqc_int_t ret;
 
     xqc_pkt_num_space_t pns;
@@ -1463,6 +1805,7 @@ xqc_stream_recv(xqc_stream_t *stream, unsigned char *recv_buf, size_t recv_buf_s
     size_t read = 0;
     size_t frame_left;
     *fin = 0;
+    xqc_usec_t now = xqc_monotonic_timestamp();
 
     if (stream->stream_state_recv >= XQC_RECV_STREAM_ST_RESET_RECVD) {
         stream->stream_state_recv = XQC_RECV_STREAM_ST_RESET_READ;
@@ -1493,6 +1836,11 @@ xqc_stream_recv(xqc_stream_t *stream, unsigned char *recv_buf, size_t recv_buf_s
             if (stream->stream_data_in.buffered_frame_count > 0) {
                 stream->stream_data_in.buffered_frame_count--;
             }
+            if (stream_frame->recv_ts) {
+                xqc_frame_submit_delay_t *delay = xqc_malloc(sizeof(xqc_frame_submit_delay_t));
+                delay->delay = now - stream_frame->recv_ts;
+                xqc_list_add(&delay->submit_delay_list, &stream->stream_submit_delay_list);
+            }
             xqc_free(stream_frame->data);
             xqc_free(stream_frame);
             continue;
@@ -1518,6 +1866,11 @@ xqc_stream_recv(xqc_stream_t *stream, unsigned char *recv_buf, size_t recv_buf_s
             xqc_list_del_init(&stream_frame->sf_list);
             if (stream->stream_data_in.buffered_frame_count > 0) {
                 stream->stream_data_in.buffered_frame_count--;
+            }
+            if (stream_frame->recv_ts) {
+                xqc_frame_submit_delay_t *delay = xqc_malloc(sizeof(xqc_frame_submit_delay_t));
+                delay->delay = now - stream_frame->recv_ts;
+                xqc_list_add(&delay->submit_delay_list, &stream->stream_submit_delay_list);
             }
             xqc_free(stream_frame->data);
             xqc_free(stream_frame);
@@ -1620,7 +1973,6 @@ xqc_stream_send(xqc_stream_t *stream, unsigned char *send_data, size_t send_data
             goto do_buff;
         }
 
-
         if (pkt_type == XQC_PTYPE_0RTT && conn->zero_rtt_count >= XQC_PACKET_0RTT_MAX_COUNT) {
             xqc_log(conn->log, XQC_LOG_DEBUG, "|too many 0rtt packets|zero_rtt_count:%ud|", conn->zero_rtt_count);
             ret = -XQC_EAGAIN;
@@ -1637,6 +1989,7 @@ xqc_stream_send(xqc_stream_t *stream, unsigned char *send_data, size_t send_data
                                                send_data + offset,
                                                send_data_size - offset,
                                                &send_data_written);
+
         if (ret) {
             xqc_log(conn->log, XQC_LOG_ERROR, "|xqc_write_stream_frame_to_packet error|");
             XQC_CONN_ERR(conn, TRA_INTERNAL_ERROR);
@@ -1646,6 +1999,22 @@ xqc_stream_send(xqc_stream_t *stream, unsigned char *send_data, size_t send_data
         offset += send_data_written;
         if (fin_only) {
             fin_only_done = 1;
+            break;
+        }
+    }
+
+    xqc_stream_id_t stream_id = stream->stream_id;
+    if (fin && !xqc_get_stream_type(stream_id)) {
+        xqc_list_head_t *pos;
+        xqc_list_head_t *head = &conn->conn_send_queue->sndq_send_packets;
+
+        if (!xqc_list_empty(&stream->stream_send_queue)) {
+            head = &stream->stream_send_queue;
+        }
+
+        xqc_list_for_each_reverse(pos, head) {
+            xqc_packet_out_t *packet_out = xqc_list_entry(pos, xqc_packet_out_t, po_list);
+            stream->stream_last_packet_out = packet_out;
             break;
         }
     }
@@ -1737,6 +2106,8 @@ xqc_stream_buff_data(xqc_stream_t *stream, unsigned char *send_data, size_t send
     write_buff->next_write_offset = 0;
     write_buff->fin = fin;
 
+
+
     buff_list->total_len += send_data_size;
     xqc_list_add_tail(&write_buff->sw_list, &buff_list->write_buff_list);
 
@@ -1797,7 +2168,7 @@ xqc_stream_write_buffed_data_to_packets(xqc_stream_t *stream)
 void
 xqc_process_write_streams(xqc_connection_t *conn)
 {
-    XQC_DEBUG_PRINT
+    XQC_DEBUG_PRINT(conn->log);
     xqc_int_t ret;
     xqc_stream_t *stream;
     xqc_list_head_t *pos, *next;
@@ -1805,6 +2176,7 @@ xqc_process_write_streams(xqc_connection_t *conn)
 
     xqc_list_for_each_safe(pos, next, &conn->conn_write_streams) {
         stream = xqc_list_entry(pos, xqc_stream_t, write_stream_list);
+
         if (stream->stream_flag & XQC_STREAM_FLAG_DATA_BLOCKED
             || conn->conn_flag & XQC_CONN_FLAG_DATA_BLOCKED) 
         {
@@ -1820,7 +2192,9 @@ xqc_process_write_streams(xqc_connection_t *conn)
             XQC_CONN_ERR(conn, TRA_INTERNAL_ERROR);
             return;
         }
+
         ret = stream->stream_if->stream_write_notify(stream, stream->user_data);
+
         if (ret < 0) {
             xqc_log(conn->log, XQC_LOG_ERROR, "|stream_write_notify err:%d|flag:%d|stream_id:%ui|conn:%p|",
                     ret, stream->stream_flag, stream->stream_id, stream->stream_conn);
@@ -1832,7 +2206,7 @@ xqc_process_write_streams(xqc_connection_t *conn)
 void
 xqc_process_read_streams(xqc_connection_t *conn)
 {
-    XQC_DEBUG_PRINT
+    XQC_DEBUG_PRINT(conn->log);
     xqc_int_t ret;
     xqc_stream_t *stream;
     xqc_list_head_t *pos, *next;
@@ -1865,7 +2239,7 @@ xqc_process_read_streams(xqc_connection_t *conn)
 void
 xqc_process_crypto_write_streams(xqc_connection_t *conn)
 {
-    XQC_DEBUG_PRINT
+    XQC_DEBUG_PRINT(conn->log);
     xqc_int_t ret;
     xqc_stream_t *stream;
     for (int i = XQC_ENC_LEV_INIT; i < XQC_ENC_LEV_MAX; i++) {
@@ -1884,7 +2258,7 @@ xqc_process_crypto_write_streams(xqc_connection_t *conn)
 void
 xqc_process_crypto_read_streams(xqc_connection_t *conn)
 {
-    XQC_DEBUG_PRINT
+    XQC_DEBUG_PRINT(conn->log);
     xqc_int_t ret;
     xqc_stream_t *stream;
     for (int i = XQC_ENC_LEV_INIT; i < XQC_ENC_LEV_MAX; i++) {
@@ -1929,6 +2303,52 @@ xqc_destroy_frame_list(xqc_list_head_t *head)
         xqc_destroy_stream_frame(stream_frame);
     }
 }
+
+void
+xqc_get_assembling_delay(xqc_stream_t *stream, char *assembling_delay)
+{
+    assembling_delay[0] = '\0';
+    xqc_list_head_t *head = &stream->stream_submit_delay_list;
+
+    size_t used = 0;
+    const size_t CAP = 8192;
+
+    xqc_list_head_t *pos, *next;
+    int first = 1;
+
+    if (!head || xqc_list_empty(head)) {
+        return;
+    }
+
+    xqc_list_for_each_safe(pos, next, head) {
+        xqc_frame_submit_delay_t *frame_delay =
+            xqc_list_entry(pos, xqc_frame_submit_delay_t, submit_delay_list);
+
+        if (used + 1 >= CAP) break;
+
+        if (!first) {
+            if (used + 1 < CAP) {
+                assembling_delay[used++] = ' ';
+                assembling_delay[used] = '\0';
+            } else {
+                break;
+            }
+        }
+
+        int n = snprintf(assembling_delay + used, CAP - used, "%lu",
+                         (unsigned long)frame_delay->delay);
+        if (n < 0) break;
+        if ((size_t)n >= CAP - used) {
+            assembling_delay[CAP - 1] = '\0';
+            break;
+        }
+        xqc_list_del_init(pos);
+        xqc_free(frame_delay);
+        used += (size_t)n;
+        first = 0;
+    }
+}
+
 
 void
 xqc_destroy_write_buff_list(xqc_list_head_t *head)
@@ -1992,4 +2412,12 @@ xqc_stream_closing(xqc_stream_t *stream, xqc_int_t err)
         stream->stream_if->stream_closing_notify(stream, err,
                                                  stream->user_data);
     }
+}
+
+void
+xqc_process_stream_reset(xqc_connection_t *conn, xqc_stream_t *stream)
+{
+    xqc_send_queue_destroy_packets_list(&stream->stream_send_queue);
+
+    xqc_log_stream_fin(conn, stream);
 }

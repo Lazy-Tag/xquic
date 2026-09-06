@@ -9,6 +9,7 @@
 #include "src/transport/xqc_engine.h"
 #include "src/http3/xqc_h3_conn.h"
 #include "src/http3/xqc_h3_ext_bytestream.h"
+#include "src/transport/xqc_send_queue.h"
 
 xqc_h3_stream_t *
 xqc_h3_stream_create(xqc_h3_conn_t *h3c, xqc_stream_t *stream, xqc_h3_stream_type_t type,
@@ -404,6 +405,7 @@ xqc_h3_stream_send_data_frame(xqc_h3_stream_t *h3s, unsigned char *data, size_t 
     xqc_int_t ret;
     uint8_t fin_only = fin && !data_size;
     uint8_t fin_only_sent = 0;
+    uint8_t header_sent = 0;
     uint8_t fin_flag_for_quic_stream = 0;
     unsigned char *pos;
 
@@ -464,6 +466,9 @@ xqc_h3_stream_send_data_frame(xqc_h3_stream_t *h3s, unsigned char *data, size_t 
             }
 
             h3s->data_frame.header_sent += sent;
+            if (sent > 0) {
+                header_sent = 1;
+            }
 
             xqc_log(h3s->log, XQC_LOG_DEBUG, "|send_header|success|fin:%d|fin_only:%d|\n", fin, fin_only);
 
@@ -499,7 +504,7 @@ xqc_h3_stream_send_data_frame(xqc_h3_stream_t *h3s, unsigned char *data, size_t 
     } while (data_sent < data_size);
 
     /* Nothing sent */
-    if (data_sent == 0 && fin_only_sent == 0) {
+    if (data_sent == 0 && fin_only_sent == 0 && header_sent == 0) {
         return -XQC_EAGAIN;
     }
     return data_sent;
@@ -984,7 +989,6 @@ xqc_h3_stream_process_request(xqc_h3_stream_t *h3s, unsigned char *data, size_t 
         processed += read;
 
         xqc_bool_t fin = pctx->state == XQC_H3_FRM_STATE_END ? XQC_TRUE : XQC_FALSE;
-
         /* begin to parse the payload of a frame */
         if (pctx->state >= XQC_H3_FRM_STATE_PAYLOAD) {
             switch (pctx->frame.type) {

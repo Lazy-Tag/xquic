@@ -12,9 +12,9 @@ set(
 )
 
 include_directories(
-    "${CMAKE_SOURCE_DIR}/"
-    "${CMAKE_SOURCE_DIR}/include"
-    ${CMAKE_SOURCE_DIR}
+    "${xquic_SOURCE_DIR}/"
+    "${xquic_SOURCE_DIR}/include"
+    ${xquic_SOURCE_DIR}
     ${CUNIT_INCLUDE_DIRS}
     ${LIBEVENT_INCLUDE_DIR}
 )

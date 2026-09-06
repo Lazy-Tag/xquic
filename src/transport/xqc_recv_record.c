@@ -245,6 +245,7 @@ uint32_t
 xqc_get_ack_frequency(xqc_connection_t *conn, xqc_path_ctx_t *path)
 {
     if(xqc_conn_is_handshake_confirmed(conn)
+       && !conn->conn_settings.mp_tack
        && conn->conn_settings.adaptive_ack_frequency
        && path->path_send_ctl->ctl_ack_sent_cnt >= 100)
     {
@@ -252,7 +253,7 @@ xqc_get_ack_frequency(xqc_connection_t *conn, xqc_path_ctx_t *path)
         return xqc_max(conn->conn_settings.ack_frequency, 10);
     }
 
-    return conn->conn_settings.ack_frequency; 
+    return conn->conn_settings.ack_frequency;
 }
 
 void
@@ -280,19 +281,30 @@ xqc_maybe_should_ack(xqc_connection_t *conn, xqc_path_ctx_t *path, xqc_pn_ctl_t 
 
     xqc_send_ctl_t *send_ctl = path->path_send_ctl;
     uint32_t ack_frequency = xqc_get_ack_frequency(conn, path);
+    xqc_bool_t bypass_ack_frequency =
+        pns == XQC_PNS_APP_DATA
+        && send_ctl->ctl_ack_eliciting_pkt[pns] >= 1
+        && conn->conn_qoe_ack_frequency_bypass
+        && conn->conn_qoe_ack_minrtt_version != 0
+        && conn->conn_qoe_state.allocation_version
+            == conn->conn_qoe_ack_minrtt_version;
 
-    if (send_ctl->ctl_ack_eliciting_pkt[pns] >= ack_frequency
+    if (bypass_ack_frequency
+        || send_ctl->ctl_ack_eliciting_pkt[pns] >= ack_frequency
         || (pns <= XQC_PNS_HSK && send_ctl->ctl_ack_eliciting_pkt[pns] >= 1)
         || (out_of_order && send_ctl->ctl_ack_eliciting_pkt[pns] >= 1))
     {
         path->path_flag |= XQC_PATH_FLAG_SHOULD_ACK_INIT << pns;
         conn->ack_flag |= (1 << (pns + path->path_id * XQC_PNS_N));
-        
+
         xqc_timer_unset(&send_ctl->path_timer_manager, XQC_TIMER_ACK_INIT + pns);
+        if (bypass_ack_frequency) {
+            conn->conn_qoe_ack_frequency_bypass = XQC_FALSE;
+        }
 
         xqc_log(conn->log, XQC_LOG_DEBUG, "|yes|path:%ui|out_of_order:%d|ack_eliciting_pkt:%ud|"
-                "pns:%d|flag:%s|ack_freq:%ud|", 
-                path->path_id, out_of_order, 
+                "pns:%d|flag:%s|ack_freq:%ud|",
+                path->path_id, out_of_order,
                 send_ctl->ctl_ack_eliciting_pkt[pns],
                 pns, xqc_conn_flag_2_str(conn, conn->conn_flag),
                 ack_frequency);
@@ -311,11 +323,12 @@ xqc_maybe_should_ack(xqc_connection_t *conn, xqc_path_ctx_t *path, xqc_pn_ctl_t 
     }
 }
 
+
 int
 xqc_ack_sent_record_init(xqc_ack_sent_record_t *record)
 {
-    record->last_add_time = 0;
-    record->ack_sent = xqc_rarray_create(8, sizeof(xqc_ack_sent_entry_t));
+    record->ack_sent = xqc_rarray_create(
+        XQC_ACK_SENT_RECORD_CAPACITY, sizeof(xqc_ack_sent_entry_t));
     if (!record->ack_sent) {
         return XQC_ERROR;
     }
@@ -325,7 +338,6 @@ xqc_ack_sent_record_init(xqc_ack_sent_record_t *record)
 void 
 xqc_ack_sent_record_reset(xqc_ack_sent_record_t *record)
 {
-    record->last_add_time = 0;
     xqc_rarray_reinit(record->ack_sent);
 }
 
@@ -341,12 +353,25 @@ xqc_ack_sent_record_destroy(xqc_ack_sent_record_t *record)
 int
 xqc_ack_sent_record_add(xqc_ack_sent_record_t *record, xqc_packet_out_t *packet_out, xqc_usec_t srtt, xqc_usec_t now)
 {
-    /* Record once per round trip */
-    if (record->last_add_time + srtt > now) {
+    xqc_rarray_t *ra = record->ack_sent;
+    uint64_t size = xqc_rarray_size(ra);
+
+    /* Keep one current confirmation record per ACK origin path. */
+    for (uint64_t i = 0; i < size; i++) {
+        xqc_ack_sent_entry_t *entry = xqc_rarray_get(ra, i);
+        if (!entry || entry->path_id != packet_out->po_path_to_be_ack) {
+            continue;
+        }
+
+        if (now < entry->sent_time || now - entry->sent_time < srtt) {
+            return XQC_OK;
+        }
+
+        entry->pkt_num = packet_out->po_pkt.pkt_num;
+        entry->largest_ack = packet_out->po_largest_ack;
+        entry->sent_time = now;
         return XQC_OK;
     }
-
-    xqc_rarray_t *ra = record->ack_sent;
 
     if (xqc_rarray_full(ra)) {
         xqc_rarray_pop_back(ra);
@@ -358,36 +383,65 @@ xqc_ack_sent_record_add(xqc_ack_sent_record_t *record, xqc_packet_out_t *packet_
     }
     entry->pkt_num = packet_out->po_pkt.pkt_num;
     entry->largest_ack = packet_out->po_largest_ack;
-
-    record->last_add_time = now;
+    entry->path_id = packet_out->po_path_to_be_ack;
+    entry->sent_time = now;
 
     return XQC_OK;
 }
 
-xqc_packet_number_t
-xqc_ack_sent_record_on_ack(xqc_ack_sent_record_t *record, xqc_ack_info_t *ack_info)
+static xqc_bool_t
+xqc_ack_sent_entry_is_acked(xqc_ack_sent_entry_t *entry,
+    xqc_ack_info_t *ack_info)
 {
-    xqc_pktno_range_t *range = &ack_info->ranges[0];
-    xqc_rarray_t *ra = record->ack_sent;
-    uint64_t size = xqc_rarray_size(ra);
-    xqc_ack_sent_entry_t *entry;
-
-    for (uint64_t i = 0; i < size; i++) {
-        entry = xqc_rarray_get(ra, i);
-        if (!entry) {
-            return 0;
-        }
-
-        while (entry->pkt_num < range->low) {
-            if (range == &ack_info->ranges[ack_info->n_ranges - 1]) {
-                return 0;
-            }
-            ++range;
-        }
-        if (entry->pkt_num <= range->high && entry->pkt_num >= range->low) {
-            xqc_rarray_pop_from(ra, i);
-            return entry->largest_ack;
+    for (unsigned i = 0; i < ack_info->n_ranges; i++) {
+        if (entry->pkt_num >= ack_info->ranges[i].low
+            && entry->pkt_num <= ack_info->ranges[i].high)
+        {
+            return XQC_TRUE;
         }
     }
-    return 0;
+    return XQC_FALSE;
+}
+
+size_t
+xqc_ack_sent_record_on_ack(xqc_ack_sent_record_t *record,
+    xqc_ack_info_t *ack_info, xqc_ack_sent_entry_t *acked_entries,
+    size_t acked_entries_cap)
+{
+    if (!record || !record->ack_sent || !ack_info || !acked_entries
+        || acked_entries_cap == 0)
+    {
+        return 0;
+    }
+
+    xqc_ack_sent_entry_t retained[XQC_ACK_SENT_RECORD_CAPACITY];
+    size_t retained_count = 0;
+    size_t acked_count = 0;
+    xqc_rarray_t *ra = record->ack_sent;
+    size_t size = xqc_rarray_size(ra);
+
+    for (size_t i = 0; i < size; i++) {
+        xqc_ack_sent_entry_t *entry = xqc_rarray_get(ra, i);
+        if (!entry) {
+            break;
+        }
+
+        if (xqc_ack_sent_entry_is_acked(entry, ack_info)
+            && acked_count < acked_entries_cap)
+        {
+            acked_entries[acked_count++] = *entry;
+
+        } else if (retained_count < XQC_ACK_SENT_RECORD_CAPACITY) {
+            retained[retained_count++] = *entry;
+        }
+    }
+
+    xqc_rarray_reinit(ra);
+    for (size_t i = retained_count; i > 0; i--) {
+        xqc_ack_sent_entry_t *entry = xqc_rarray_push_front(ra);
+        if (entry) {
+            *entry = retained[i - 1];
+        }
+    }
+    return acked_count;
 }

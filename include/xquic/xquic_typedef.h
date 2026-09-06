@@ -98,6 +98,7 @@ typedef struct xqc_conn_qos_stats_s         xqc_conn_qos_stats_t;
 
 typedef uint64_t        xqc_msec_t; /* store millisecond values */
 typedef uint64_t        xqc_usec_t; /* store microsecond values */
+typedef int64_t         xqc_owd_t;   /* 存储owd（单向时延）可能为负数 */
 
 typedef uint64_t        xqc_packet_number_t;
 typedef uint64_t        xqc_stream_id_t;

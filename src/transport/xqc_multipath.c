@@ -150,6 +150,7 @@ xqc_path_create(xqc_connection_t *conn, xqc_cid_t *scid, xqc_cid_t *dcid, uint64
     path->path_create_time = xqc_monotonic_timestamp();
     path->curr_pkt_out_size = conn->pkt_out_size;
     path->path_max_pkt_out_size = conn->max_pkt_out_size;
+    path->path_recv_ext_frame = XQC_FALSE;
 
     /* insert path to conn_paths_list */
     xqc_list_add_tail(&path->path_list, &conn->conn_paths_list);
@@ -192,8 +193,10 @@ xqc_path_init(xqc_path_ctx_t *path, xqc_connection_t *conn)
 
     if (path->path_id == XQC_INITIAL_PATH_ID) {
         xqc_set_path_state(path, XQC_PATH_STATE_ACTIVE);
+        xqc_timer_set(&path->path_send_ctl->path_timer_manager,
+            XQC_TIMER_BANDWIDTH_CALCULATE, xqc_monotonic_timestamp(), XQC_BANDWIDTH_CALCULATE_TIME);
+        path->path_last_interval = XQC_BANDWIDTH_CALCULATE_TIME;
         conn->validated_path_count++;
-
     } else {
         /* generate random data for path challenge, store it to validate path_response */
         ret = xqc_generate_path_challenge_data(conn, path);
@@ -427,7 +430,7 @@ xqc_conn_is_current_mp_version_supported(xqc_multipath_version_t mp_version)
 }
 
 xqc_int_t
-xqc_conn_create_path(xqc_engine_t *engine, const xqc_cid_t *scid, uint64_t *new_path_id, int path_status)
+xqc_conn_create_path(xqc_engine_t *engine, xqc_path_type_t path_type, const xqc_cid_t *scid, uint64_t *new_path_id, int path_status)
 {
     xqc_connection_t *conn = NULL;
     xqc_path_ctx_t *path = NULL;
@@ -476,6 +479,11 @@ xqc_conn_create_path(xqc_engine_t *engine, const xqc_cid_t *scid, uint64_t *new_
     xqc_engine_wakeup_once(engine);
 
     *new_path_id = path->path_id;
+    path->path_type = path_type;
+    // 第二条链路，一同给初始链路修改链路类型
+    if (conn->create_path_count == 2) {
+        conn->conn_initial_path->path_type = path_type == XQC_LINK_WIFI? XQC_LINK_CELL : XQC_LINK_WIFI;
+    }
 
     return XQC_OK;
 }
@@ -838,7 +846,7 @@ xqc_stream_path_metrics_on_recv(xqc_connection_t *conn, xqc_stream_t *stream, xq
 void
 xqc_path_send_buffer_append(xqc_path_ctx_t *path, xqc_packet_out_t *packet_out, xqc_list_head_t *head)
 {
-    /* remove from conn send queue and  add to the path schduled buffer */
+    /* remove from conn send queue and add to the path scheduled buffer */
     xqc_list_del_init(&packet_out->po_list);
     xqc_list_add_tail(&packet_out->po_list, head);
 
@@ -1086,6 +1094,9 @@ xqc_path_validate(xqc_path_ctx_t *path)
 
     if (path->path_state == XQC_PATH_STATE_VALIDATING) {
         xqc_set_path_state(path, XQC_PATH_STATE_ACTIVE);
+        xqc_timer_set(&path->path_send_ctl->path_timer_manager,
+            XQC_TIMER_BANDWIDTH_CALCULATE, xqc_monotonic_timestamp(), XQC_BANDWIDTH_CALCULATE_TIME);
+        path->path_last_interval = XQC_BANDWIDTH_CALCULATE_TIME;
         path->parent_conn->validated_path_count++;
 
         xqc_log(conn->log, XQC_LOG_DEBUG, 

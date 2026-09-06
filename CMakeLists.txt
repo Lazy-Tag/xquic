@@ -3,13 +3,14 @@
 cmake_minimum_required (VERSION 3.5)
 project (xquic)
 
+
 set (xquic_VERSION_MAJOR 0)
 set (xquic_VERSION_MINOR 1)
 set (CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
-option (XQC_ENABLE_BBR2 "enable bbr2" OFF)
-option (XQC_ENABLE_COPA "enable copa" OFF)
-option (XQC_ENABLE_RENO "enable reno" OFF)
+option (XQC_ENABLE_BBR2 "enable bbr2" ON)
+option (XQC_ENABLE_COPA "enable copa" ON)
+option (XQC_ENABLE_RENO "enable reno" ON)
 option (XQC_ENABLE_UNLIMITED "enable unlimited cc" OFF)
 option (XQC_ENABLE_MP_INTEROP "enable MPQUIC interop" OFF)
 option (XQC_NO_PID_PACKET_PROCESS "do not expose path_id in xqc_engine_packet_process" OFF)
@@ -137,7 +138,7 @@ configure_file (
 include_directories(include
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${SSL_INC_PATH}
-    ${CMAKE_SOURCE_DIR}
+    ${xquic_SOURCE_DIR}
 )
 
 
@@ -224,6 +225,7 @@ set(
     TRANSPORT_SOURCES
     "src/transport/xqc_engine.c"
     "src/transport/xqc_conn.c"
+    "src/transport/xqc_weighted_stream_scheduler.c"
     "src/transport/xqc_client.c"
     "src/transport/xqc_cid.c"
     "src/transport/xqc_packet_parser.c"
@@ -249,11 +251,16 @@ set(
     "src/transport/reinjection_control/xqc_reinj_default.c"
     "src/transport/reinjection_control/xqc_reinj_deadline.c"
     "src/transport/reinjection_control/xqc_reinj_dgram.c"
+    "src/transport/reinjection_control/xqc_reinj_chorus.c"
     "src/transport/scheduler/xqc_scheduler_minrtt.c"
     "src/transport/scheduler/xqc_scheduler_common.c"
+    "src/transport/scheduler/xqc_scheduler_ack_v1.c"
+    "src/transport/scheduler/xqc_scheduler_ack_v2.c"
     "src/transport/scheduler/xqc_scheduler_backup.c"
     "src/transport/scheduler/xqc_scheduler_backup_fec.c"
     "src/transport/scheduler/xqc_scheduler_rap.c"
+    "src/transport/scheduler/xqc_scheduler_ecf.c"
+    "src/transport/scheduler/xqc_scheduler_chorus.c"
 )
 
 if(XQC_ENABLE_MP_INTEROP)
@@ -413,6 +420,20 @@ add_library(
     STATIC
     ${XQC_SOURCE}
 )
+
+add_library(
+    xquic-static-debug
+    EXCLUDE_FROM_ALL
+    STATIC
+    ${XQC_SOURCE}
+)
+
+if(CMAKE_C_COMPILER_ID MATCHES "MSVC")
+    target_compile_options(xquic-static-debug PRIVATE /Od)
+else()
+    target_compile_options(xquic-static-debug PRIVATE -O0 -g -UNDEBUG)
+endif()
+target_compile_definitions(xquic-static-debug PRIVATE XQC_DEBUG)
 
 add_library(
     xquic

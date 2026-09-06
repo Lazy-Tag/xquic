@@ -20,6 +20,7 @@
 /* the congestion control types */
 typedef enum cc_type_s {
     CC_TYPE_BBR,
+    CC_TYPE_BBR2,
     CC_TYPE_CUBIC,
     CC_TYPE_RENO,
     CC_TYPE_COPA
@@ -46,7 +47,7 @@ static size_t READ_FILE_BUF_LEN = 2 *1024 * 1024;
 // #define DEBUG printf("%s:%d (%s)\n",__FILE__, __LINE__ ,__FUNCTION__);
 
 
-#define RSP_HDR_BUF_LEN 32
+#define RSP_HDR_BUF_LEN 64
 typedef enum h3_hdr_type {
     /* rsp */
     H3_HDR_STATUS,
@@ -56,6 +57,7 @@ typedef enum h3_hdr_type {
     H3_HDR_SCHEME,
     H3_HDR_HOST,
     H3_HDR_PATH,
+    H3_HDR_RANGE,
 
     H3_HDR_CNT
 } H3_HDR_TYPE;

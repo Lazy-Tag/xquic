@@ -11,6 +11,7 @@
 #include "src/transport/xqc_stream.h"
 #include "src/transport/xqc_utils.h"
 #include "src/transport/xqc_packet_out.h"
+#include "src/transport/reinjection_control/xqc_reinj_chorus.h"
 
 #include "src/common/xqc_common.h"
 #include "src/common/xqc_malloc.h"
@@ -59,6 +60,9 @@ xqc_packet_out_replicate(xqc_packet_out_t *dst, xqc_packet_out_t *src)
     if (src->po_payload) {
         dst->po_payload = dst->po_buf + (src->po_payload - src->po_buf);
     }
+    if (src->po_padding) {
+        dst->po_padding = dst->po_buf + (src->po_padding - src->po_buf);
+    }
 
     dst->po_origin = NULL;
     dst->po_flag &= ~XQC_POF_IN_FLIGHT;
@@ -73,7 +77,10 @@ xqc_packet_out_replicate(xqc_packet_out_t *dst, xqc_packet_out_t *src)
 xqc_int_t
 xqc_conn_try_reinject_packet(xqc_connection_t *conn, xqc_packet_out_t *packet_out)
 {
-    xqc_path_ctx_t *path = conn->scheduler_callback->xqc_scheduler_get_path(conn->scheduler, conn, packet_out, 1, 1, NULL);
+
+    xqc_path_ctx_t *path = conn->scheduler_callback->xqc_scheduler_get_path(conn->scheduler, conn, packet_out, 1, 1, NULL, NULL);
+
+
     if (path == NULL) {
         xqc_log(conn->log, XQC_LOG_DEBUG, "|MP|REINJ|fail to schedule a path|reinject|");
         return -XQC_EMP_SCHEDULE_PATH;
@@ -87,6 +94,7 @@ xqc_conn_try_reinject_packet(xqc_connection_t *conn, xqc_packet_out_t *packet_ou
     }
 
     xqc_packet_out_replicate(po_copy, packet_out);
+    xqc_packet_out_remove_extension_frame(po_copy);
     xqc_packet_out_remove_ack_frame(po_copy);
 
     /* update path_flag */
@@ -118,17 +126,20 @@ xqc_conn_reinject_unack_packets(xqc_connection_t *conn, xqc_reinjection_mode_t m
 {
     xqc_list_head_t *pos, *next;
     xqc_packet_out_t *packet_out;
-
+    int skip_cnt = 0;
+    xqc_bool_t scan_all = conn->reinj_callback
+        && conn->reinj_callback->xqc_reinj_ctl_can_reinject
+           == xqc_chorus_reinj_ctl_cb.xqc_reinj_ctl_can_reinject;
     xqc_list_for_each_safe(pos, next, &conn->conn_send_queue->sndq_unacked_packets[XQC_PNS_APP_DATA]) {
         packet_out = xqc_list_entry(pos, xqc_packet_out_t, po_list);
         if (conn->reinj_callback
             && conn->reinj_callback->xqc_reinj_ctl_can_reinject
-            && conn->reinj_callback->xqc_reinj_ctl_can_reinject(conn->reinj_ctl, packet_out, mode))
-        {
+            && conn->reinj_callback->xqc_reinj_ctl_can_reinject(conn->reinj_ctl, packet_out, mode)) {
                     
             if (xqc_conn_try_reinject_packet(conn, packet_out) != XQC_OK) {
-                continue;
+                break;
             }
+            conn->conn_reinj_size++;
 
             xqc_log(conn->log, XQC_LOG_DEBUG, "|MP|REINJ|reinject unacked packets|"
                     "pkt_num:%ui|size:%ud|pkt_type:%s|frame:%s|mode:%d|",
@@ -136,6 +147,8 @@ xqc_conn_reinject_unack_packets(xqc_connection_t *conn, xqc_reinjection_mode_t m
                     xqc_pkt_type_2_str(packet_out->po_pkt.pkt_type),
                     xqc_frame_type_2_str(conn->engine, packet_out->po_frame_types),
                     mode);
+        } else if (!scan_all && skip_cnt++ > 100) {
+            break;
         }
     }
 

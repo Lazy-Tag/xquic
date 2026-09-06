@@ -2788,7 +2788,7 @@ int main(int argc, char *argv[]) {
     }
 #endif
     else {
-        printf("unknown cong_ctrl, option is b, r, c, u\n");
+        printf("unknown cong_ctrl, option is b, B, c, r, P, bbr+, bbr2+, u\n");
         return -1;
     }
     printf("congestion control flags: %x\n", cong_flags);

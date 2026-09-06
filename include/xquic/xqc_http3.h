@@ -48,15 +48,11 @@ typedef void (*xqc_h3_handshake_finished_pt)(xqc_h3_conn_t *h3_conn, void *h3c_u
 typedef void (*xqc_h3_conn_ping_ack_notify_pt)(xqc_h3_conn_t *h3_conn, const xqc_cid_t *cid,
     void *ping_user_data, void *h3c_user_data);
 
-
 typedef struct xqc_h3_conn_settings_s xqc_h3_conn_settings_t;
-/**
- * @brief In this callback, only operations related to modifying current_settings is allowed.
- *        This callback is triggered before the connection has been fully initialized.
- *        PLEASE DO NOT call any XQUIC APIs in this callback.
- */
-typedef void (*xqc_h3_conn_init_settings_pt)(xqc_h3_conn_t *h3_conn, 
+typedef void (*xqc_h3_conn_init_settings_pt)(xqc_h3_conn_t *h3_conn,
     xqc_h3_conn_settings_t *current_settings, void *h3c_user_data);
+
+typedef void (*xqc_h3_conn_qoe_update_pt)(xqc_h3_conn_t *h3_conn, void *h3c_user_data);
 
 /**
  * @brief http3 request callbacks
@@ -234,12 +230,18 @@ typedef struct xqc_request_stats_s {
 
     uint8_t     is_fec_protected;
     uint8_t     block_size_mode;
-    xqc_int_t   fec_blk_lack_num;       /* number of lack source symbol when receive last repair symbol */
-    xqc_usec_t  fec_blk_lack_time;      /* (first block) block finish time - last received rpr (in block) time */
-    xqc_usec_t  fec_req_delay_time;     /* request finish time - last received rpr time */
+    xqc_int_t   fec_blk_lack_num;
+    xqc_usec_t  fec_blk_lack_time;
+    xqc_usec_t  fec_req_delay_time;
     xqc_usec_t  recv_time_with_fec;
     xqc_usec_t  final_packet_time;
     xqc_usec_t  stream_close_delay;
+
+    uint64_t    out_of_order_count;
+
+    char        assembling_delay[4096];
+
+    int         stream_id;
 } xqc_request_stats_t;
 
 /**
@@ -400,8 +402,10 @@ typedef struct xqc_h3_conn_callbacks_s {
     /** ping callback. which will be triggered when ping is acked */
     xqc_h3_conn_ping_ack_notify_pt      h3_conn_ping_acked;            /* optional */
 
-    xqc_h3_conn_init_settings_pt        h3_conn_init_settings;
+    xqc_h3_conn_init_settings_pt        h3_conn_init_settings;         /* optional */
 
+    /** http3 QoE update */
+    xqc_h3_conn_qoe_update_pt           h3_qoe_update;                /* optional */
 } xqc_h3_conn_callbacks_t;
 
 
@@ -734,7 +738,7 @@ void xqc_h3_request_set_user_data(xqc_h3_request_t *h3_request, void *user_data)
 
 /**
  * @brief close request, send QUIC RESET_STREAM frame to peer. h3_request_close_notify will 
- * triggered when request is finally destroyed
+ * triggered when the request is finally destroyed
  * 
  * @param h3_request handler of http3 request
  * @return XQC_OK for success, others for error
@@ -997,6 +1001,16 @@ xqc_int_t xqc_h3_ext_datagram_send_multiple(xqc_h3_conn_t *conn,
     struct iovec *iov, uint64_t *dgram_id_list, size_t iov_size, 
     size_t *sent_cnt, size_t *sent_bytes,
     xqc_data_qos_level_t qos_level);
+
+/**
+ * @brief update QoE information to xquic
+ *
+ * @param h3_conn handler of qoe update
+ * @param qoe QoE of application
+ * @return
+ */
+XQC_EXPORT_PUBLIC_API
+void xqc_h3_conn_update_qoe(xqc_h3_conn_t *h3_conn, xqc_conn_qoe_state_t qoe);
 
 
 #ifdef __cplusplus

@@ -64,6 +64,15 @@ xqc_send_queue_destroy(xqc_send_queue_t *send_queue)
         xqc_send_queue_destroy_packets_list(&send_queue->sndq_unacked_packets[pns]);
     }
 
+    xqc_list_head_t *pos, *next;
+    xqc_stream_t *stream;
+    xqc_connection_t *conn = send_queue->sndq_conn;
+    xqc_list_for_each_safe(pos, next, &conn->conn_all_streams) {
+        stream = xqc_list_entry(pos, xqc_stream_t, all_stream_list);
+        xqc_send_queue_destroy_packets_list(&stream->stream_send_queue);
+
+    }
+
     xqc_send_queue_destroy_packets_list(&send_queue->sndq_lost_packets);
     xqc_send_queue_destroy_packets_list(&send_queue->sndq_free_packets);
     xqc_send_queue_destroy_packets_list(&send_queue->sndq_buff_1rtt_packets);
@@ -96,6 +105,13 @@ xqc_send_queue_pre_destroy(xqc_send_queue_t *send_queue)
     for (xqc_pkt_num_space_t pns = 0; pns < XQC_PNS_N; ++pns) {
         xqc_send_queue_pre_destroy_packets_list(send_queue, &send_queue->sndq_unacked_packets[pns]);
     }
+    xqc_list_head_t *pos, *next;
+    xqc_stream_t *stream;
+    xqc_connection_t *conn = send_queue->sndq_conn;
+    xqc_list_for_each_safe(pos, next, &conn->conn_all_streams) {
+        stream = xqc_list_entry(pos, xqc_stream_t, all_stream_list);
+        xqc_send_queue_pre_destroy_packets_list(send_queue, &stream->stream_send_queue);
+    }
 
     xqc_send_queue_pre_destroy_packets_list(send_queue, &send_queue->sndq_lost_packets);
     xqc_send_queue_pre_destroy_packets_list(send_queue, &send_queue->sndq_buff_1rtt_packets);
@@ -122,7 +138,7 @@ xqc_send_queue_get_packet_out(xqc_send_queue_t *send_queue, unsigned need, xqc_p
         }
     }
 
-    packet_out = xqc_packet_out_get_and_insert_send(send_queue, pkt_type);
+    packet_out = xqc_packet_out_get_and_insert_send(send_queue, pkt_type, &send_queue->sndq_send_packets);
     if (packet_out == NULL) {
         return NULL;
     }
@@ -132,7 +148,7 @@ xqc_send_queue_get_packet_out(xqc_send_queue_t *send_queue, unsigned need, xqc_p
 
 xqc_packet_out_t *
 xqc_send_queue_get_packet_out_for_stream(xqc_send_queue_t *send_queue, unsigned need, xqc_pkt_type_t pkt_type,
-    xqc_stream_t *stream)
+    xqc_stream_t *stream, xqc_list_head_t* head)
 {
     xqc_packet_out_t *packet_out;
     xqc_list_head_t  *pos;
@@ -141,7 +157,7 @@ xqc_send_queue_get_packet_out_for_stream(xqc_send_queue_t *send_queue, unsigned 
         list = &send_queue->sndq_send_packets_high_pri;
     }
 
-    xqc_list_for_each_reverse(pos, list) {
+    xqc_list_for_each_reverse(pos, head) {
         packet_out = xqc_list_entry(pos, xqc_packet_out_t, po_list);
         if (packet_out->po_pkt.pkt_type == pkt_type
             && xqc_get_po_remained_size(packet_out) >= need
@@ -158,7 +174,7 @@ xqc_send_queue_get_packet_out_for_stream(xqc_send_queue_t *send_queue, unsigned 
         break;
     }
 
-    packet_out = xqc_packet_out_get_and_insert_send(send_queue, pkt_type);
+    packet_out = xqc_packet_out_get_and_insert_send(send_queue, pkt_type, head);
     if (packet_out == NULL) {
         return NULL;
     }
@@ -201,6 +217,13 @@ int xqc_send_queue_out_queue_empty(xqc_send_queue_t *send_queue)
         for (xqc_send_type_t type = 0; type < XQC_SEND_TYPE_N; type++) {
             empty = empty && xqc_list_empty(&path->path_schedule_buf[type]);
         }
+    }
+
+    xqc_stream_t *stream;
+    xqc_connection_t *conn = send_queue->sndq_conn;
+    xqc_list_for_each_safe(pos, next, &conn->conn_all_streams) {
+        stream = xqc_list_entry(pos, xqc_stream_t, all_stream_list);
+        empty = empty && xqc_list_empty(&stream->stream_send_queue);
     }
 
     return empty;
@@ -473,10 +496,23 @@ xqc_send_queue_drop_0rtt_packets(xqc_connection_t *conn)
         }
     }
 
-    xqc_list_head_t *pos_path, *next_path;
+    xqc_list_head_t *pos_stream, *next_stream;
+    xqc_stream_t *stream;
+    xqc_list_for_each_safe(pos_stream, next_stream, &conn->conn_all_streams) {
+        stream = xqc_list_entry(pos_stream, xqc_stream_t, all_stream_list);
+
+        xqc_list_for_each_safe(pos, next, &stream->stream_send_queue) {
+            packet_out = xqc_list_entry(pos, xqc_packet_out_t, po_list);
+            if (packet_out->po_pkt.pkt_type == XQC_PTYPE_0RTT) {
+                xqc_send_queue_remove_send(pos);
+                xqc_send_queue_insert_free(packet_out, &send_queue->sndq_free_packets, send_queue);
+            }
+        }
+    }
+
     xqc_path_ctx_t *path;
-    xqc_list_for_each_safe(pos_path, next_path, &conn->conn_paths_list) {
-        path = xqc_list_entry(pos_path, xqc_path_ctx_t, path_list);
+    xqc_list_for_each_safe(pos, next, &conn->conn_paths_list) {
+        path = xqc_list_entry(pos, xqc_path_ctx_t, path_list);
 
         xqc_list_for_each_safe(pos, next, &path->path_schedule_buf[XQC_SEND_TYPE_NORMAL]) {
             packet_out = xqc_list_entry(pos, xqc_packet_out_t, po_list);
@@ -568,12 +604,20 @@ xqc_send_queue_drop_packets_with_type(xqc_send_ctl_t *send_ctl, xqc_send_queue_t
     xqc_path_ctx_t *path;
     xqc_list_for_each_safe(pos_path, next_path, &send_queue->sndq_conn->conn_paths_list) {
         path = xqc_list_entry(pos_path, xqc_path_ctx_t, path_list);
-
         xqc_send_queue_drop_packets_from_list_with_type(send_ctl, send_queue, type, &path->path_schedule_buf[XQC_SEND_TYPE_NORMAL_HIGH_PRI], "path_high_pri", XQC_TRUE);
         xqc_send_queue_drop_packets_from_list_with_type(send_ctl, send_queue, type, &path->path_schedule_buf[XQC_SEND_TYPE_NORMAL], "path_send", XQC_TRUE);
         xqc_send_queue_drop_packets_from_list_with_type(send_ctl, send_queue, type, &path->path_schedule_buf[XQC_SEND_TYPE_RETRANS], "path_lost", XQC_TRUE);
         xqc_send_queue_drop_packets_from_list_with_type(send_ctl, send_queue, type, &path->path_schedule_buf[XQC_SEND_TYPE_PTO_PROBE], "path_pto_probe", XQC_TRUE);
     }
+
+    xqc_list_head_t *pos_stream, *next_stream;
+    xqc_stream_t *stream;
+    xqc_connection_t *conn = send_ctl->ctl_conn;
+    xqc_list_for_each_safe(pos_stream, next_stream, &conn->conn_all_streams) {
+        stream = xqc_list_entry(pos_stream, xqc_stream_t, all_stream_list);
+        xqc_send_queue_drop_packets_from_list_with_type(send_ctl, send_queue, type, &stream->stream_send_queue, "send", XQC_FALSE);
+    }
+
 }
 
 void xqc_send_queue_drop_initial_packets(xqc_connection_t *conn)
@@ -720,6 +764,22 @@ xqc_send_queue_drop_stream_frame_packets(xqc_connection_t *conn, xqc_stream_id_t
             if (drop) {
                 count++;
                 xqc_path_send_buffer_remove(path, packet_out);
+                xqc_send_queue_insert_free(packet_out, &send_queue->sndq_free_packets, send_queue);
+            }
+        }
+    }
+
+    xqc_list_head_t *pos_stream, *next_stream;
+    xqc_stream_t *stream;
+    xqc_list_for_each_safe(pos_stream, next_stream, &conn->conn_all_streams) {
+        stream = xqc_list_entry(pos_stream, xqc_stream_t, all_stream_list);
+
+        xqc_list_for_each_safe(pos, next, &stream->stream_send_queue) {
+            packet_out = xqc_list_entry(pos, xqc_packet_out_t, po_list);
+            drop = xqc_send_ctl_stream_frame_can_drop(packet_out, stream_id);
+            if (drop) {
+                count++;
+                xqc_send_queue_remove_send(pos);
                 xqc_send_queue_insert_free(packet_out, &send_queue->sndq_free_packets, send_queue);
             }
         }

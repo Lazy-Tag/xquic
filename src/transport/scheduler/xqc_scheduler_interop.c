@@ -3,6 +3,7 @@
  */
 
 #include "src/transport/scheduler/xqc_scheduler_interop.h"
+#include "src/transport/scheduler/xqc_scheduler_ack_v1.h"
 #include "src/transport/scheduler/xqc_scheduler_common.h"
 #include "src/transport/xqc_send_ctl.h"
 
@@ -22,7 +23,7 @@ xqc_interop_scheduler_init(void *scheduler, xqc_log_t *log, xqc_scheduler_params
 xqc_path_ctx_t *
 xqc_interop_scheduler_get_path(void *scheduler,
     xqc_connection_t *conn, xqc_packet_out_t *packet_out, int check_cwnd, int reinject,
-    xqc_bool_t *cc_blocked)
+    xqc_bool_t *cc_blocked, xqc_path_ctx_t *bound_path)
 {
     xqc_path_ctx_t *best_path = NULL;
     xqc_path_ctx_t *best_standby_path = NULL;
@@ -65,7 +66,7 @@ xqc_interop_scheduler_get_path(void *scheduler,
             }
         }
 
-        if (!xqc_scheduler_check_path_can_send(path, packet_out, check_cwnd)) {
+        if (!xqc_scheduler_check_path_can_send(path, packet_out, check_cwnd, limited)) {
             continue;
         }
 
@@ -112,4 +113,5 @@ const xqc_scheduler_callback_t xqc_interop_scheduler_cb = {
     .xqc_scheduler_size             = xqc_interop_scheduler_size,
     .xqc_scheduler_init             = xqc_interop_scheduler_init,
     .xqc_scheduler_get_path         = xqc_interop_scheduler_get_path,
+    .xqc_scheduler_get_ack_path     = xqc_scheduler_get_ack_path_v1,
 };

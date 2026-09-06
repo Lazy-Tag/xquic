@@ -13,6 +13,7 @@
 #include <signal.h>
 #include <fcntl.h>
 #include <stdlib.h>
+#include <math.h>
 #include <time.h>
 #include <inttypes.h>
 #include <string.h>
@@ -20,6 +21,7 @@
 #include "common.h"
 #include "xqc_hq.h"
 #include "../tests/platform.h"
+#include "src/http3/xqc_h3_request.h"
 
 #ifdef XQC_SYS_WINDOWS
 #pragma comment(lib,"ws2_32.lib")
@@ -41,6 +43,9 @@
 #define MAX_BUF_SIZE            (100*1024*1024)
 #define XQC_INTEROP_TLS_GROUPS  "P-256:X25519:P-384:P-521"
 #define MAX_PATH_CNT            2
+
+int tot_cnt;
+uint64_t start_time;
 
 
 typedef enum xqc_demo_cli_alpn_type_s {
@@ -146,7 +151,7 @@ typedef struct xqc_demo_cli_net_config_s {
 /* definition for quic */
 #define MAX_SESSION_TICKET_LEN      8192    /* session ticket len */
 #define MAX_TRANSPORT_PARAMS_LEN    8192    /* transport parameter len */
-#define XQC_MAX_TOKEN_LEN           8192     /* token len */
+#define XQC_DEMO_MAX_TOKEN_LEN      8192     /* token len */
 
 #define SESSION_TICKET_FILE         "session_ticket"
 #define TRANSPORT_PARAMS_FILE       "transport_params"
@@ -164,7 +169,7 @@ typedef struct xqc_demo_cli_quic_config_s {
     int  tp_len;                        /* transport params len */
     char tp[MAX_TRANSPORT_PARAMS_LEN];  /* transport params buf */
     int  token_len;                     /* token len */
-    char token[XQC_MAX_TOKEN_LEN];      /* token buf */
+    char token[XQC_DEMO_MAX_TOKEN_LEN]; /* token buf */
 
     char *cipher_suites;                /* cipher suites */
 
@@ -172,6 +177,28 @@ typedef struct xqc_demo_cli_quic_config_s {
     uint64_t keyupdate_pkt_threshold;   /* packet limit of a single 1-rtt key, 0 for unlimited */
 
     uint8_t mp_ack_on_any_path;
+
+    /* reduce ack frequency */
+    int  mp_tack;
+
+    /* ack schedule */
+    int  mp_ack_schedule;
+    int  qoe_ack_minrtt_schedule;
+
+    /* stream recv window */
+    int  mp_max_recv_window;
+
+    /* attach stream on specific path */
+    int  mp_scheduler_t;
+
+    int  ack_frequency;
+
+    struct ack_scheduler_params {
+        double k;
+        double delta;
+    } ack_scheduler_params;
+
+    int mp_extension_frequecy;
 
     char mp_sched[32];
     uint8_t mp_backup;
@@ -204,11 +231,11 @@ typedef struct xqc_demo_cli_quic_config_s {
 
     char co_str[XQC_CO_STR_MAX_LEN];
 
+    size_t parallel_req;
+
     int recreate_path;
     int close_path_id;
-
     int use_x25519;
-
     xqc_msec_t path0_rebind_time;
     xqc_msec_t path1_rebind_time;
     uint8_t read_old_sockets;
@@ -549,9 +576,13 @@ xqc_demo_cli_on_stream_fin(xqc_demo_cli_user_stream_t *user_stream)
             xqc_hq_conn_close(conn_ctx->engine, user_conn->hqc_handle, &user_conn->cid);
         }
     }
-    printf("task[%d], fin_cnt: %d, fin_flag: %d\n", task_idx, 
+    printf("task[%d], fin_cnt: %d, fin_flag: %d\n", task_idx,
         ctx->schedule.schedule_info[task_idx].req_fin_cnt,
         ctx->schedule.schedule_info[task_idx].fin_flag);
+    if (ctx->schedule.schedule_info[task_idx].req_fin_cnt == tot_cnt) {
+        printf("Total elapsed time: %lu ms\n", (xqc_now() - start_time) / 1000);
+        exit(0);
+    }
 }
 
 /* directly finish a task */
@@ -561,6 +592,7 @@ xqc_demo_cli_on_task_finish(xqc_demo_cli_ctx_t *ctx, xqc_demo_cli_task_t *task)
     xqc_demo_cli_close_task(task);
     ctx->task_ctx.schedule.schedule_info[task->task_idx].status = TASK_STATUS_FINISHED;
 
+    printf("Total elapsed time: %lu ms\n", (xqc_now() - start_time) / 1000);
     printf("task finished, total task_req_cnt: %d, req_fin_cnt: %d, req_sent_cnt: %d, "
             "req_create_cnt: %d\n", task->req_cnt, 
             ctx->task_ctx.schedule.schedule_info[task->task_idx].req_fin_cnt,
@@ -891,8 +923,7 @@ xqc_demo_cli_conn_create_path(const xqc_cid_t *cid, void *conn_user_data)
         {
             backup = 1;
         }
-
-        ret = xqc_conn_create_path(ctx->engine, &(user_conn->cid), &path_id, backup);
+        ret = xqc_conn_create_path(ctx->engine, XQC_LINK_CELL, &(user_conn->cid), &path_id, backup);
         if (ret < 0) {
             printf("not support mp, xqc_conn_create_path err = %d\n", ret);
             return;
@@ -1215,7 +1246,6 @@ xqc_demo_cli_h3_request_read_notify(xqc_h3_request_t *h3_request, xqc_request_no
 
     xqc_demo_path_status_trigger(user_conn);
 
-    // printf("xqc_demo_cli_h3_request_read_notify, h3_request: %p, user_stream: %p\n", h3_request, user_stream);
     if (flag & XQC_REQ_NOTIFY_READ_HEADER) {
         xqc_http_headers_t *headers;
         headers = xqc_h3_request_recv_headers(h3_request, &fin);
@@ -1282,17 +1312,17 @@ xqc_demo_cli_h3_request_read_notify(xqc_h3_request_t *h3_request, xqc_request_no
         stats = xqc_h3_request_get_stats(h3_request);
         xqc_msec_t now_us = xqc_now();
         printf("\033[33m>>>>>>>> request time cost:%"PRIu64" us, speed:%"PRIu64" K/s \n"
-               ">>>>>>>> send_body_size:%zu, recv_body_size:%zu \033[0m\n"
+               ">>>>>>>> send_body_size:%zu, recv_body_size:%zu out_of_order:%zu\033[0m\n"
                "stream_info:%s\n",
                now_us - user_stream->start_time,
                (stats.send_body_size + stats.recv_body_size) * 1000 / (now_us - user_stream->start_time),
-               stats.send_body_size, stats.recv_body_size, stats.stream_info);
+               stats.send_body_size, stats.recv_body_size, stats.out_of_order_count, stats.stream_info);
         
         if (user_stream->recv_body_fp) {
             fclose(user_stream->recv_body_fp);
             user_stream->recv_body_fp = NULL;
         }
-        // xqc_demo_cli_on_stream_fin(user_stream);
+        xqc_demo_cli_on_stream_fin(user_stream);
         task_idx = user_stream->user_conn->task->task_idx;
         if (ctx->schedule.schedule_info[task_idx].req_create_cnt
             < ctx->tasks[task_idx].user_conn->task->req_cnt
@@ -1312,7 +1342,7 @@ xqc_demo_cli_h3_request_read_notify(xqc_h3_request_t *h3_request, xqc_request_no
             } else {
                 xqc_demo_cli_continue_send_reqs(ctx->tasks[task_idx].user_conn);
             }
-            
+
         }
     }
 
@@ -1336,7 +1366,7 @@ xqc_demo_cli_h3_request_close_notify(xqc_h3_request_t *h3_request, void *user_da
     xqc_demo_cli_user_conn_t *user_conn = user_stream->user_conn;
 
     /* task schedule */
-    xqc_demo_cli_on_stream_fin(user_stream);
+    // xqc_demo_cli_on_stream_fin(user_stream);
 
     xqc_request_stats_t stats;
     stats = xqc_h3_request_get_stats(h3_request);
@@ -1641,7 +1671,7 @@ xqc_demo_cli_init_0rtt(xqc_demo_cli_client_args_t *args)
 
     /* read token */
     ret = xqc_demo_cli_read_token(
-        args->quic_cfg.token, XQC_MAX_TOKEN_LEN);
+        args->quic_cfg.token, XQC_DEMO_MAX_TOKEN_LEN);
     args->quic_cfg.token_len = ret > 0 ? ret : 0;
 }
 
@@ -1693,6 +1723,12 @@ xqc_demo_cli_init_conneciton_settings(xqc_conn_settings_t* settings,
         cong_ctrl = xqc_bbr_cb;
         break;
 
+#ifdef XQC_ENABLE_BBR2
+    case CC_TYPE_BBR2:
+        cong_ctrl = xqc_bbr2_cb;
+        break;
+#endif
+
     case CC_TYPE_CUBIC:
         cong_ctrl = xqc_cubic_cb;
         break;
@@ -1724,6 +1760,14 @@ xqc_demo_cli_init_conneciton_settings(xqc_conn_settings_t* settings,
 #endif
     }
 
+    if (strncmp(args->quic_cfg.mp_sched, "ecf", strlen("ecf")) == 0) {
+        sched = xqc_ecf_scheduler_cb;
+    }
+
+    if (strncmp(args->quic_cfg.mp_sched, "chorus", strlen("chorus")) == 0) {
+        sched = xqc_chorus_scheduler_cb;
+    }
+
     memset(settings, 0, sizeof(xqc_conn_settings_t));
     settings->pacing_on = args->net_cfg.pacing;
     settings->cong_ctrl_callback = cong_ctrl;
@@ -1735,6 +1779,15 @@ xqc_demo_cli_init_conneciton_settings(xqc_conn_settings_t* settings,
     settings->keyupdate_pkt_threshold = args->quic_cfg.keyupdate_pkt_threshold;
     settings->enable_multipath = args->net_cfg.multipath;
     settings->mp_ack_on_any_path = args->quic_cfg.mp_ack_on_any_path;
+    settings->mp_tack = args->quic_cfg.mp_tack,
+    settings->mp_ack_schedule = args->quic_cfg.mp_ack_schedule,
+    settings->qoe_ack_minrtt_schedule = args->quic_cfg.qoe_ack_minrtt_schedule,
+    settings->mp_max_recv_window = args->quic_cfg.mp_max_recv_window,
+    settings->mp_scheduler_t = args->quic_cfg.mp_scheduler_t,
+    settings->ack_frequency = args->quic_cfg.ack_frequency,
+    settings->mp_ack_scheduler_params.k = args->quic_cfg.ack_scheduler_params.k;
+    settings->mp_ack_scheduler_params.delta = args->quic_cfg.ack_scheduler_params.delta;
+    settings->mp_extension_freq = args->quic_cfg.mp_extension_frequecy;
     settings->scheduler_callback = sched;
     settings->recv_rate_bytes_per_sec = args->quic_cfg.recv_rate;
     settings->mp_enable_reinjection = args->quic_cfg.reinjection;
@@ -1744,12 +1797,14 @@ xqc_demo_cli_init_conneciton_settings(xqc_conn_settings_t* settings,
     settings->mp_ping_on = 1;
     settings->is_interop_mode = args->quic_cfg.is_interop_mode;
     settings->max_pkt_out_size = args->quic_cfg.max_pkt_sz;
-    settings->max_udp_payload_size = args->quic_cfg.max_pkt_sz;
-    settings->adaptive_ack_frequency = 1;
+    settings->adaptive_ack_frequency = 0;
     settings->init_max_path_id = args->quic_cfg.init_max_path_id;
     if (args->req_cfg.throttled_req != -1) {
         settings->enable_stream_rate_limit = 1;
         settings->recv_rate_bytes_per_sec = 0;
+    }
+    if (!settings->mp_max_recv_window) {
+        settings->mp_max_recv_window = 16 * 1024 * 1024;
     }
     memcpy(settings->conn_option_str, args->quic_cfg.co_str,
            XQC_CO_STR_MAX_LEN);
@@ -1787,6 +1842,8 @@ xqc_demo_cli_init_args(xqc_demo_cli_client_args_t *args)
     args->quic_cfg.backup_path_id = 1;
     args->quic_cfg.quic_version = XQC_VERSION_V1;
     args->quic_cfg.use_x25519 = 0;
+    args->quic_cfg.ack_scheduler_params.k = XQC_ACK_SCHEDULER_DEFAULT_K;
+    args->quic_cfg.ack_scheduler_params.delta = 0.0;
 
     args->req_cfg.throttled_req = -1;
 
@@ -1921,7 +1978,7 @@ xqc_demo_cli_usage(int argc, char *argv[])
         "Options:\n"
         "   -a    Server addr.\n"
         "   -p    Server port.\n"
-        "   -c    Congestion Control Algorithm. r:reno b:bbr c:cubic P:copa\n"
+        "   -c    Congestion Control Algorithm. b:BBR B:BBRv2 c:CUBIC r:Reno P:Copa\n"
         "   -C    Pacing on.\n"
         "   -t    Connection timeout. Default 3 seconds.\n"
         "   -S    cipher suites\n"
@@ -1940,7 +1997,7 @@ xqc_demo_cli_usage(int argc, char *argv[])
         "   -i    interface to create a path. For instance, we can use '-i lo -i lo' to create two paths via lo.\n"
         "   -w    waiting N ms to start the first request.\n"
         "   -P    enable MPQUIC to return ACK_MPs on any paths.\n"
-        "   -s    multipath scheduler (interop, minrtt, backup), default: interop\n"
+        "   -s    multipath scheduler (interop, minrtt, backup, ecf, chorus), default: interop\n"
         "   -b    set the second path as a backup path\n"
         "   -Z    close one path after X ms\n"
         "   -z    path id to be closed\n"
@@ -1951,7 +2008,7 @@ xqc_demo_cli_usage(int argc, char *argv[])
         "   -R    Reinjection (1,2,4) \n"
         "   -V    Multipath Version\n"
         "   -B    Set initial path standby after recvd first application data, and set initial path available after X ms\n"
-        "   -I    Idle interval between requests (ms)\n"
+        "   -I    enable QoE ACK min-rtt scheduler (v2)\n"
         "   -n    Throttling the {1,2,...}xn-th requests\n"
         "   -e    NAT rebinding on path 0 after x ms\n"
         "   -E    NAT rebinding on path 1 after x ms\n"
@@ -1963,7 +2020,13 @@ xqc_demo_cli_usage(int argc, char *argv[])
         "   -y    cid rotation after x ms\n"
         "   -Y    cid retirement after x ms\n"
         "   -f    max path id\n"
-        "   -5    use X25519 group as the first choice\n"
+        "   -W    enable tack to reduce ack frequency, default: false\n"
+        "   -X    enable ACK schedule, default: false\n"
+        "   -Y    enable attach stream on specific path, default false\n"
+        "   -O    enable set max stream recv window, default: 16MiB\n"
+        "   -j    set ack frequency, default: 2\n"
+        "   -g    set k in ack scheduler [0, 1], default: 0.2\n"
+        "   -q    set delta in ack scheduler, default: 0.0 (unused)\n"
         , prog);
 }
 
@@ -1972,7 +2035,7 @@ xqc_demo_cli_parse_args(int argc, char *argv[],
     xqc_demo_cli_client_args_t *args)
 {
     int ch = 0;
-    while ((ch = getopt(argc, argv, "a:p:c:Ct:S:0m:A:D:l:L:k:K:U:u:dMoi:w:Ps:b:Z:NQT:R:V:B:I:n:e:E:F:G:r:x:y:Y:f:z:q65O")) != -1) {
+    while ((ch = getopt(argc, argv, "a:p:c:Ct:S:0m:A:D:l:L:k:K:U:u:dMoi:w:PWXY:Hs:bZ:NQT:R:V:B:In:eEF:G:r:x:y:Y:f:O:j:g:q:v:")) != -1) {
         switch (ch) {
         /* server ip */
         case '6':
@@ -1996,10 +2059,13 @@ xqc_demo_cli_parse_args(int argc, char *argv[],
         /* congestion control */
         case 'c':
             printf("option cong_ctl :%s\n", optarg);
-            /* r:reno b:bbr c:cubic p:copa */
+            /* b:BBR B:BBRv2 c:CUBIC r:Reno P:Copa */
             switch (*optarg) {
             case 'b':
                 args->net_cfg.cc = CC_TYPE_BBR;
+                break;
+            case 'B':
+                args->net_cfg.cc = CC_TYPE_BBR2;
                 break;
             case 'c':
                 args->net_cfg.cc = CC_TYPE_CUBIC;
@@ -2152,6 +2218,31 @@ xqc_demo_cli_parse_args(int argc, char *argv[],
             args->quic_cfg.mp_ack_on_any_path = 1;
             break;
 
+        case 'W':
+            printf("option enable tack to reduce ack frequency\n");
+            args->quic_cfg.mp_tack = 1;
+            break;
+
+        case 'X':
+            printf("option enable ACK schedule \n");
+            args->quic_cfg.mp_ack_schedule = 1;
+            break;
+
+        case 'I':
+            printf("option enable QoE ACK min-rtt schedule\n");
+            args->quic_cfg.qoe_ack_minrtt_schedule = 1;
+            break;
+
+        case 'O':
+            printf("option set max stream recv window\n");
+            args->quic_cfg.mp_max_recv_window = atoi(optarg);
+            break;
+
+        case 'Y':
+            printf("option enable attach stream on specific path %s\n", optarg);
+            args->quic_cfg.mp_scheduler_t = atoi(optarg);
+            break;
+
         case 's':
             printf("option scheduler: %s\n", optarg);
             strncpy(args->quic_cfg.mp_sched, optarg, 31);
@@ -2167,16 +2258,6 @@ xqc_demo_cli_parse_args(int argc, char *argv[],
         case 'Z':
             printf("option close a path after %s ms\n", optarg);
             args->quic_cfg.close_path = atoi(optarg);
-            break;
-
-        case 'z':
-            printf("option close path id:%s\n", optarg);
-            args->quic_cfg.close_path_id = atoi(optarg);
-            break;
-
-        case 'q':
-            printf("option re-create path id\n");
-            args->quic_cfg.recreate_path = 1;
             break;
 
         case 'N':
@@ -2198,6 +2279,38 @@ xqc_demo_cli_parse_args(int argc, char *argv[],
             printf("option reinjection: %s\n", optarg);
             args->quic_cfg.reinjection = atoi(optarg);
             break;
+
+        case 'j':
+            printf("option set ack frequency: %s\n", optarg);
+            args->quic_cfg.ack_frequency = atoi(optarg);
+            break;
+
+        case 'g':
+            printf("option set k in ack scheduler: %s\n", optarg);
+            {
+                char *end = NULL;
+                double k = strtod(optarg, &end);
+                if (end == optarg || *end != '\0' || !isfinite(k)
+                    || k < 0.0 || k > 1.0)
+                {
+                    fprintf(stderr,
+                        "invalid ACK scheduler k '%s'; use %.3f\n",
+                        optarg, XQC_ACK_SCHEDULER_DEFAULT_K);
+                    k = XQC_ACK_SCHEDULER_DEFAULT_K;
+                }
+                args->quic_cfg.ack_scheduler_params.k = k;
+            }
+            break;
+
+        case 'q':
+            printf("option set delta in ack scheduler: %s\n", optarg);
+            args->quic_cfg.ack_scheduler_params.delta = atof(optarg);
+            break;
+
+        case 'v':
+            printf("option set extension frequency: %s\n", optarg);
+            args->quic_cfg.mp_extension_frequecy = atoi(optarg);
+            break;
         
         case 'V':
             printf("option multipath version: %s\n", optarg);
@@ -2208,11 +2321,6 @@ xqc_demo_cli_parse_args(int argc, char *argv[],
             printf("option multipath set path status: %s ms\n", optarg);
             args->quic_cfg.send_path_standby = 1;
             args->quic_cfg.path_status_timer_threshold = atoi(optarg) * 1000;
-            break;
-
-        case 'I':
-            printf("option idle gap: %s\n", optarg);
-            args->req_cfg.idle_gap = atoi(optarg);
             break;
 
         case 'n':
@@ -2232,11 +2340,6 @@ xqc_demo_cli_parse_args(int argc, char *argv[],
             args->quic_cfg.path1_rebind_time = atoi(optarg);
             break;    
             
-        case 'O':
-            printf("also read from old sockets after rebinding\n");
-            args->quic_cfg.read_old_sockets = 1;
-            break;
-
         case 'F':
             printf("MTU size: %s\n", optarg);
             args->quic_cfg.max_pkt_sz = atoi(optarg);
@@ -2248,6 +2351,11 @@ xqc_demo_cli_parse_args(int argc, char *argv[],
             args->quic_cfg.co_str[XQC_CO_STR_MAX_LEN - 1] = '\0';
             break;
 
+        case 'H':
+            printf("Parallel Request: %s\n", optarg);
+            args->quic_cfg.parallel_req = 1;
+            break;
+
         case 'r':
             printf("Request batch: %s\n", optarg);
             args->req_cfg.batch_cnt = atoi(optarg);
@@ -2256,6 +2364,7 @@ xqc_demo_cli_parse_args(int argc, char *argv[],
         case 'x':
             printf("Extend request number: %s\n", optarg);
             args->req_cfg.ext_reqn = atoi(optarg);
+            tot_cnt = args->req_cfg.ext_reqn;
             break;
 
         case 'f':
@@ -2766,6 +2875,8 @@ xqc_demo_cli_start(xqc_demo_cli_user_conn_t *user_conn, xqc_demo_cli_client_args
         return;
     }
 
+    start_time = xqc_now();
+
 #if 0
     if (xqc_demo_cli_is_0rtt_compliant(args)) {
         printf("0rtt compliant, send 0rtt streams\n");
@@ -2819,8 +2930,13 @@ xqc_demo_cli_start(xqc_demo_cli_user_conn_t *user_conn, xqc_demo_cli_client_args
     } else {
         /* TODO: fix MAX_STREAMS bug */
         if (args->req_cfg.batch_cnt) {
-            xqc_demo_cli_send_requests(user_conn, args, reqs, req_cnt > args->req_cfg.batch_cnt ? args->req_cfg.batch_cnt : req_cnt);
-
+            if (args->quic_cfg.parallel_req && req_cnt >= 2) {
+                req_cnt = req_cnt > args->req_cfg.batch_cnt ? args->req_cfg.batch_cnt : req_cnt;
+                req_cnt = req_cnt < 2 ? 2 : req_cnt;
+                xqc_demo_cli_send_requests(user_conn, args, reqs, req_cnt);
+            } else {
+                xqc_demo_cli_send_requests(user_conn, args, reqs, req_cnt > args->req_cfg.batch_cnt ? args->req_cfg.batch_cnt : req_cnt);
+            }
         } else {
             xqc_demo_cli_send_requests(user_conn, args, reqs, req_cnt);
         }

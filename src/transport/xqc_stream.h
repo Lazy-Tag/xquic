@@ -9,6 +9,7 @@
 #include <xquic/xquic.h>
 #include "src/common/xqc_list.h"
 #include "src/transport/xqc_packet.h"
+#include "src/transport/xqc_reinjection.h"
 
 #define XQC_UNDEFINE_STREAM_ID XQC_MAX_UINT64_VALUE
 #define XQC_STREAM_TRANSPORT_STATE_SZ 128
@@ -81,7 +82,14 @@ typedef struct xqc_stream_frame_s {
     uint64_t                data_offset;
     uint64_t                next_read_offset;   /* next offset in frame */
     unsigned char           fin;
+    xqc_usec_t              recv_ts;
 } xqc_stream_frame_t;
+
+/* stream frame submit delay */
+typedef struct xqc_frame_submit_delay_s {
+    xqc_list_head_t         submit_delay_list;
+    xqc_usec_t              delay;
+} xqc_frame_submit_delay_t;
 
 
 /* Put all received STREAM data here */
@@ -91,6 +99,7 @@ typedef struct xqc_stream_data_in_s {
     uint64_t                merged_offset_end;  /* [0,end) */
     uint64_t                next_read_offset;   /* next offset in stream */
     uint64_t                stream_length;
+    uint64_t                last_read_offset;
     xqc_bool_t              stream_determined;
 
     /* buffered out-of-order frame resource tracking (CWE-770 mitigation) */
@@ -170,12 +179,14 @@ struct xqc_stream_s {
         uint32_t            recov_pkt_cnt;
         xqc_usec_t          fst_rpr_time;
         xqc_usec_t          last_rpr_time;
-        xqc_int_t           fec_blk_lack_num;       /* number of lack source symbol when receive last repair symbol */
-        xqc_usec_t          fec_blk_lack_time;      /* (first block) block finish time - last received rpr (in block) time */
-        xqc_usec_t          recv_time_with_fec;     /* stream received time with fec recovered packets */
-        xqc_usec_t          final_packet_time;      /* final arrived packets of current stream */
-        xqc_usec_t          stream_recv_time;       /* stream received time */
-        uint32_t            fec_send_rpr_cnt;       /* FEC repair packets sent on current stream */
+        xqc_int_t           fec_blk_lack_num;
+        xqc_usec_t          fec_blk_lack_time;
+        xqc_usec_t          recv_time_with_fec;
+        xqc_usec_t          final_packet_time;
+        xqc_usec_t          stream_recv_time;
+        uint32_t            fec_send_rpr_cnt;
+        uint64_t            out_of_order_count;
+        uint32_t            lost_count;
     } stream_stats;
 
     xqc_path_metrics_t      paths_info[XQC_MAX_PATHS_COUNT];
@@ -187,21 +198,46 @@ struct xqc_stream_s {
 
     char                    begin_trans_state[XQC_STREAM_TRANSPORT_STATE_SZ];
     char                    end_trans_state[XQC_STREAM_TRANSPORT_STATE_SZ];
-    
+
     xqc_stream_priority_t   stream_priority;
+
+    xqc_list_head_t         stream_submit_delay_list;
+    xqc_packet_out_t       *stream_last_packet_out;
+    xqc_usec_t              stream_last_blocked_ts;
+    xqc_usec_t              stream_blocked_time;
+    xqc_bool_t              stream_sent_fin;
+
+    xqc_list_head_t         stream_send_queue;
+
+    double                  stream_weight;
+    double                  stream_path_ratios[XQC_MAX_PATHS_COUNT];
+    char                   *stream_path_send_seq;
+    size_t                  stream_path_send_seq_len;
+    size_t                  stream_path_send_seq_cap;
+    int                     qoe_video_index;
+    xqc_bool_t              qoe_video_head_deferred;
+    uint64_t                chorus_path_ids[2];
+    double                  chorus_path_ratios[2];
+    uint64_t                chorus_expected_transmission_time_us;
+    xqc_usec_t              chorus_request_received_time_us;
+
     struct {
         xqc_flag_t          enable_fec;
-
-        /** current fec code rate */
         float               fec_code_rate;
-        /** symbol number in current stream */
         xqc_int_t           stream_fec_syb_num;
-
         xqc_list_head_t    *stream_fec_head;
         xqc_list_head_t    *stream_fec_tail;
-
     } stream_fec_ctl;
 };
+
+#define XQC_QOE_SPLIT_HYST 0.00
+
+typedef struct xqc_qoe_stream_item_s {
+    xqc_stream_t *stream;
+    double        w;      /* normalized weight, sum=1 */
+    double        remaining_bytes;
+    uint64_t      remaining_packets;
+} xqc_qoe_stream_item_t;
 
 static inline xqc_stream_type_t
 xqc_get_stream_type(xqc_stream_id_t stream_id)
@@ -281,6 +317,8 @@ void xqc_stream_set_flow_ctl(xqc_stream_t *stream);
 
 void xqc_stream_update_flow_ctl(xqc_stream_t *stream);
 
+xqc_bool_t xqc_stream_update_qoe(xqc_stream_t *stream,  xqc_bool_t consider_qoe, uint32_t need_sent_size, double time_need_sent, double deadline);
+
 int xqc_stream_do_send_flow_ctl(xqc_stream_t *stream);
 
 int xqc_stream_do_recv_flow_ctl(xqc_stream_t *stream);
@@ -307,6 +345,8 @@ void xqc_destroy_write_buff(xqc_stream_write_buff_t *write_buff);
 
 void xqc_destroy_frame_list(xqc_list_head_t *head);
 
+void xqc_destroy_submit_delay_list(xqc_list_head_t *head);
+
 void xqc_destroy_write_buff_list(xqc_list_head_t *head);
 
 void xqc_stream_refcnt_add(xqc_stream_t *stream);
@@ -324,7 +364,21 @@ void xqc_stream_closing(xqc_stream_t *stream, xqc_int_t err);
 
 void xqc_stream_close_discarded_stream(xqc_stream_t *stream);
 
-xqc_bool_t xqc_is_stream_finished(xqc_stream_t *stream);
+void xqc_stream_bind_path(xqc_connection_t *conn);
 
 void xqc_record_stream_state(xqc_stream_t *stream);
+void xqc_stream_update_priority(xqc_connection_t *conn, xqc_stream_id_t stream_id);
+
+void
+xqc_get_assembling_delay(xqc_stream_t *stream, char *assembling_delay);
+
+void xqc_stream_set_qoe_video_index(xqc_stream_t *stream, int video_index);
+void xqc_stream_set_chorus_expected_time(xqc_stream_t *stream,
+    uint64_t expected_time_us);
+xqc_bool_t xqc_stream_qoe_video_is_head(xqc_stream_t *stream);
+void xqc_stream_qoe_defer_video_head_write(xqc_stream_t *stream);
+void xqc_stream_qoe_wakeup_next_video_head(xqc_stream_t *stream);
+
+void
+xqc_process_stream_reset(xqc_connection_t *conn, xqc_stream_t *stream);
 #endif /* _XQC_STREAM_H_INCLUDED_ */

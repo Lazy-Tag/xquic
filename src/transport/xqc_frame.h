@@ -46,7 +46,7 @@ typedef enum {
     XQC_FRAME_MAX_PATH_ID,
     XQC_FRAME_PATH_FROZEN,
     XQC_FRAME_DATAGRAM,
-    XQC_FRAME_Extension,
+    XQC_FRAME_EXTENSION,
     XQC_FRAME_SID,
     XQC_FRAME_REPAIR_SYMBOL,
     XQC_FRAME_NUM,
@@ -120,7 +120,7 @@ typedef uint64_t xqc_frame_type_bit_t;
 #define XQC_FRAME_BIT_DATAGRAM \
     (1ULL << XQC_FRAME_DATAGRAM)
 #define XQC_FRAME_BIT_EXTENSION \
-    (1ULL << XQC_FRAME_Extension)
+    (1ULL << XQC_FRAME_EXTENSION)
 #define XQC_FRAME_BIT_SID \
     (1ULL << XQC_FRAME_SID)
 #define XQC_FRAME_BIT_REPAIR_SYMBOL \
@@ -138,7 +138,7 @@ typedef uint64_t xqc_frame_type_bit_t;
       CONNECTION_CLOSE frames, are not sent again when packet loss is
       detected, but as described in Section 10.
  */
-#define XQC_IS_ACK_ELICITING(types) ((types) & ~(XQC_FRAME_BIT_ACK | XQC_FRAME_BIT_ACK_MP| XQC_FRAME_BIT_PADDING | XQC_FRAME_BIT_CONNECTION_CLOSE))
+#define XQC_IS_ACK_ELICITING(types) ((types) & ~(XQC_FRAME_BIT_ACK | XQC_FRAME_BIT_ACK_MP | XQC_FRAME_BIT_PADDING | XQC_FRAME_BIT_CONNECTION_CLOSE | XQC_FRAME_BIT_EXTENSION))
 
 /*
  * https://tools.ietf.org/html/draft-ietf-quic-recovery-24#section-3
@@ -149,7 +149,7 @@ typedef uint64_t xqc_frame_type_bit_t;
    PADDING frames cause packets to contribute toward bytes in flight
       without directly causing an acknowledgment to be sent.
  */
-#define XQC_CAN_IN_FLIGHT(types) ((types) & ~(XQC_FRAME_BIT_ACK | XQC_FRAME_BIT_ACK_MP | XQC_FRAME_BIT_CONNECTION_CLOSE))
+#define XQC_CAN_IN_FLIGHT(types) ((types) & ~(XQC_FRAME_BIT_ACK | XQC_FRAME_BIT_ACK_MP | XQC_FRAME_BIT_CONNECTION_CLOSE | XQC_FRAME_BIT_EXTENSION))
 
 
 /*
@@ -189,6 +189,8 @@ xqc_int_t xqc_process_ack_ext_frame(xqc_connection_t *conn, xqc_packet_in_t *pac
 
 xqc_int_t xqc_process_ping_frame(xqc_connection_t *conn, xqc_packet_in_t *packet_in);
 
+xqc_int_t xqc_process_extension_frame(xqc_connection_t *conn, xqc_packet_in_t *packet_in);
+
 xqc_int_t xqc_process_new_conn_id_frame(xqc_connection_t *conn, xqc_packet_in_t *packet_in);
 
 xqc_int_t xqc_process_retire_conn_id_frame(xqc_connection_t *conn, xqc_packet_in_t *packet_in);
@@ -219,7 +221,7 @@ xqc_int_t xqc_process_path_challenge_frame(xqc_connection_t *conn, xqc_packet_in
 
 xqc_int_t xqc_process_path_response_frame(xqc_connection_t *conn, xqc_packet_in_t *packet_in);
 
-xqc_int_t xqc_process_ack_mp_frame(xqc_connection_t *conn, xqc_packet_in_t *packet_in);
+xqc_int_t xqc_process_ack_mp_frame(xqc_connection_t *conn, xqc_packet_in_t *packet_in, xqc_bool_t *ack_on_same_path);
 
 xqc_int_t xqc_process_path_abandon_frame(xqc_connection_t *conn, xqc_packet_in_t *packet_in);
 

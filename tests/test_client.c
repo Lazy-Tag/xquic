@@ -38,6 +38,13 @@
 #include "getopt.h"
 #endif
 
+#if defined(__APPLE__)
+#include <sys/types.h>
+#include <ifaddrs.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#endif
+
 extern long xqc_random(void);
 extern xqc_usec_t xqc_now();
 
@@ -315,6 +322,8 @@ char g_headers[MAX_HEADER][256];
 int g_header_cnt = 0;
 int g_ping_id = 1;
 int g_enable_multipath = 0;
+int g_enable_ack_on_any_path = 0;
+int g_enable_attach_stream = 0;
 xqc_multipath_version_t g_multipath_version = XQC_MULTIPATH_10;
 int g_enable_fec = 0;
 int g_enable_reinjection = 0;
@@ -1499,6 +1508,39 @@ xqc_client_bind_to_interface(int fd, const char *interface_name)
     return XQC_OK;
 }
 
+#if defined(__APPLE__)
+int get_ip_by_interface(const char *if_name, char *out_ip, size_t out_size)
+{
+    struct ifaddrs *ifaddr, *ifa;
+    if (getifaddrs(&ifaddr) == -1) {
+        perror("getifaddrs");
+        return -1;
+    }
+
+    for (ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr) {
+            continue;
+        }
+
+        if ((ifa->ifa_addr->sa_family == AF_INET)
+            && (strcmp(ifa->ifa_name, if_name) == 0))
+        {
+            struct sockaddr_in *sa_in = (struct sockaddr_in*)ifa->ifa_addr;
+            if (!inet_ntop(AF_INET, &(sa_in->sin_addr), out_ip, out_size)) {
+                perror("inet_ntop");
+                freeifaddrs(ifaddr);
+                return -1;
+            }
+            freeifaddrs(ifaddr);
+            return 0;
+        }
+    }
+
+    freeifaddrs(ifaddr);
+    return -1;
+}
+#endif
+
 static int 
 xqc_client_create_socket(int type, 
     const struct sockaddr *saddr, socklen_t saddr_len, char *interface_type)
@@ -1543,12 +1585,46 @@ xqc_client_create_socket(int type,
 
     g_last_sock_op_time = xqc_now();
 
-    if (interface_type != NULL
-        && xqc_client_bind_to_interface(fd, interface_type) < 0) 
-    {
-        printf("|xqc_client_bind_to_interface error|");
-        goto err;
+#if defined(__APPLE__)
+    // 如果 interface_type 用户传进来的是“en0”而不是“192.168.x.x”
+    // 就先调用 get_ip_by_interface("en0", tmp_ip, sizeof(tmp_ip)) 获取 IP
+    char tmp_ip[INET_ADDRSTRLEN] = {0};
+
+    if (interface_type != NULL && interface_type[0] != '\0') {
+
+        // 试图把 interface_type 解析成 IP
+        if (get_ip_by_interface(interface_type, tmp_ip, sizeof(tmp_ip)) == 0) {
+            printf("resolved interface %s => local IP %s\n", interface_type, tmp_ip);
+        } else {
+            // 否则把 interface_type 当作 IP 来用
+            strncpy(tmp_ip, interface_type, sizeof(tmp_ip) - 1);
+        }
+
+        // 然后再用 tmp_ip 做 inet_pton
+        struct sockaddr_in local_addr;
+        memset(&local_addr, 0, sizeof(local_addr));
+        local_addr.sin_family = AF_INET;
+        local_addr.sin_port = 0; // 系统分配端口
+        if (inet_pton(AF_INET, tmp_ip, &local_addr.sin_addr) <= 0) {
+            printf("inet_pton failed for %s\n", tmp_ip);
+            close(fd);
+            return -1;
+        }
+
+        if (bind(fd, (struct sockaddr *)&local_addr, sizeof(local_addr)) < 0) {
+            printf("bind error for %s\n", tmp_ip);
+            close(fd);
+            return -1;
+        }
+
+        printf("mac: bind to local IP %s successfully\n", tmp_ip);
     }
+#else
+    // Linux 走这里: setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "eth0", ...)
+    if (interface_type != NULL) {
+        xqc_client_bind_to_interface(fd, interface_type);
+    }
+#endif
 
     /* connect to peer addr */
 #if !defined(__APPLE__)
@@ -3514,10 +3590,11 @@ xqc_client_request_read_notify(xqc_h3_request_t *h3_request, xqc_request_notify_
         stats = xqc_h3_request_get_stats(h3_request);
         xqc_usec_t now_us = xqc_now();
         printf("\033[33m>>>>>>>> request time cost:%"PRIu64" us, speed:%"PRIu64" Kbit/s \n"
-               ">>>>>>>> send_body_size:%zu, recv_body_size:%zu \033[0m\n",
+               ">>>>>>>> send_body_size:%zu, recv_body_size:%zu out_of_order_time:%"PRIu64"\033[0m\n",
                now_us - user_stream->start_time,
                (stats.send_body_size + stats.recv_body_size)*8000/(now_us - user_stream->start_time),
-               stats.send_body_size, stats.recv_body_size);
+               stats.send_body_size, stats.recv_body_size,
+               stats.out_of_order_count);
         printf("test_result_speed: %"PRIu64" Kbit/s. request_cnt: %d.\n", (stats.send_body_size + stats.recv_body_size)*8000/(now_us - user_stream->start_time), g_req_cnt);
 
         printf("retx:%u, sent:%u, max_pto:%u\n", stats.retrans_cnt, stats.sent_pkt_cnt, stats.max_pto_backoff);
@@ -4061,7 +4138,7 @@ xqc_client_path_callback(int fd, short what, void *arg)
         b_add_path = 1;
         
         uint64_t path_id = 0;
-        int ret = xqc_conn_create_path(ctx.engine, &(user_conn->cid), &path_id, 0);
+        int ret = xqc_conn_create_path(ctx.engine, XQC_LINK_WIFI, &(user_conn->cid), &path_id, 0);
         
         if (ret < 0) {
             printf("not support mp, xqc_conn_create_path err = %d\n", ret);
@@ -4359,7 +4436,7 @@ xqc_client_ready_to_create_path(const xqc_cid_t *cid,
                 continue;
             }
         
-            int ret = xqc_conn_create_path(ctx.engine, &(user_conn->cid), &path_id, 0);
+            int ret = xqc_conn_create_path(ctx.engine, XQC_LINK_WIFI, &(user_conn->cid), &path_id, 0);
 
             if (ret < 0) {
                 printf("not support mp, xqc_conn_create_path err = %d\n", ret);
@@ -4786,7 +4863,7 @@ int main(int argc, char *argv[]) {
     };
 
     int ch = 0;
-    while ((ch = getopt_long(argc, argv, "a:p:P:n:c:Ct:T:1s:w:r:l:Ed:u:H:h:Gx:6NMR:i:V:v:q:o:fe:F:D:b:B:J:Q:U:AyzS:g", long_opts, NULL)) != -1) {
+    while ((ch = getopt_long(argc, argv, "a:p:P:n:c:Ct:T:1s:w:r:l:Ed:u:H:h:Gx:6NXYMR:i:V:v:q:o:fe:F:D:b:B:J:Q:U:AyzS:g", long_opts, NULL)) != -1) {
         switch (ch) {
         case 'U':
             printf("option send_datagram 0 (off), 1 (on), 2(on + batch): %s\n", optarg);
@@ -4922,6 +4999,14 @@ int main(int argc, char *argv[]) {
         case 'N': /* No encryption */
             printf("option No crypt: %s\n", "yes");
             g_no_crypt = 1;
+            break;
+        case 'X':
+            printf("option enable attach stream on specific path: %s\n", optarg);
+            g_enable_attach_stream = 1;
+            break;
+        case 'Y':
+            printf("option enable ack on any path: %s\n", optarg);
+            g_enable_ack_on_any_path = 1;
             break;
         case 'M':
             printf("option enable multi-path: %s\n", optarg);
@@ -5208,7 +5293,7 @@ int main(int argc, char *argv[]) {
     } 
 #endif
     else {
-        printf("unknown cong_ctrl, option is b, r, c, B, bbr+, bbr2+, u\n");
+        printf("unknown cong_ctrl, option is b, B, c, r, P, bbr+, bbr2+, u\n");
         return -1;
     }
     printf("congestion control flags: %x\n", cong_flags);
@@ -5228,6 +5313,8 @@ int main(int argc, char *argv[]) {
         .keyupdate_pkt_threshold = 0,
         .max_datagram_frame_size = g_max_dgram_size,
         .enable_multipath = g_enable_multipath,
+        .mp_ack_on_any_path = g_enable_ack_on_any_path & g_enable_multipath,
+        .mp_scheduler_t = g_enable_attach_stream & g_enable_multipath,
         .enable_encode_fec = g_enable_fec,
         .enable_decode_fec = g_enable_fec,
         .multipath_version = g_multipath_version,

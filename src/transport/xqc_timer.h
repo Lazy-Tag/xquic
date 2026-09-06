@@ -19,6 +19,8 @@
 
 #define XQC_PMTUD_START_DELAY               5000
 
+#define XQC_BANDWIDTH_CALCULATE_TIME        200000
+
 typedef enum xqc_timer_level {
     XQC_PATH_LEVEL_TIMER,
     XQC_CONN_LEVEL_TIMER,
@@ -36,6 +38,7 @@ typedef enum xqc_timer_type {
     XQC_TIMER_NAT_REBINDING,
     XQC_TIMER_PATH_IDLE,
     XQC_TIMER_PATH_DRAINING,
+    XQC_TIMER_BANDWIDTH_CALCULATE,
 
     /* connection level (conn->conn_timer_manager->timer[XQC_TIMER_N]) */
     XQC_TIMER_CONN_IDLE,

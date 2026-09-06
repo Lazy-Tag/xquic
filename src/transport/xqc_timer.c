@@ -10,14 +10,15 @@
 static const char * const timer_type_2_str[XQC_TIMER_N] = {
 
     /* path level (path->path_send_ctl->path_timer_manager->timer[XQC_TIMER_N])*/
-    [XQC_TIMER_ACK_INIT]        = "ACK_INIT",
-    [XQC_TIMER_ACK_HSK]         = "ACK_HSK",
-    [XQC_TIMER_ACK_01RTT]       = "ACK_01RTT",
-    [XQC_TIMER_LOSS_DETECTION]  = "LOSS_DETECTION",
-    [XQC_TIMER_PACING]          = "PACING",
-    [XQC_TIMER_NAT_REBINDING]   = "NAT_REBINDING",
-    [XQC_TIMER_PATH_IDLE]       = "PATH_IDLE",
-    [XQC_TIMER_PATH_DRAINING]   = "PATH_DRAINING",
+    [XQC_TIMER_ACK_INIT]                = "ACK_INIT",
+    [XQC_TIMER_ACK_HSK]                 = "ACK_HSK",
+    [XQC_TIMER_ACK_01RTT]               = "ACK_01RTT",
+    [XQC_TIMER_LOSS_DETECTION]          = "LOSS_DETECTION",
+    [XQC_TIMER_PACING]                  = "PACING",
+    [XQC_TIMER_NAT_REBINDING]           = "NAT_REBINDING",
+    [XQC_TIMER_PATH_IDLE]               = "PATH_IDLE",
+    [XQC_TIMER_PATH_DRAINING]           = "PATH_DRAINING",
+    [XQC_TIMER_BANDWIDTH_CALCULATE]     = "XQC_TIMER_BANDWIDTH_CALCULATE",
 
     /* connection level (conn->conn_timer_manager->timer[XQC_TIMER_N]) */
     [XQC_TIMER_CONN_IDLE]       = "CONN_IDLE",
@@ -155,6 +156,26 @@ xqc_timer_path_idle_timeout(xqc_timer_type_t type, xqc_usec_t now, void *user_da
         xqc_path_closed(path);
     }
 
+}
+
+void
+xqc_timer_path_bandwidth_calculate(xqc_timer_type_t type, xqc_usec_t now, void *user_data)
+{
+    xqc_send_ctl_t *send_ctl = (xqc_send_ctl_t *)user_data;
+    xqc_connection_t *conn = send_ctl->ctl_conn;
+    xqc_path_ctx_t *path = send_ctl->ctl_path;
+
+    uint64_t interval = 1000000 / path->path_last_interval;
+    uint64_t bw = path->path_recv_or_send_for_bw_calc * interval << 3;
+    path->path_last_bandwidth = bw;
+    path->path_bandwidth -= path->path_bandwidth >> 2;
+    path->path_bandwidth += bw >> 2;
+    path->path_max_bandwidth = xqc_max(path->path_max_bandwidth, path->path_bandwidth);
+    path->path_recv_or_send_for_bw_calc = 0;
+
+    path->path_last_interval = xqc_min(XQC_BANDWIDTH_CALCULATE_TIME, send_ctl->ctl_srtt >> 2);
+    xqc_timer_set(&send_ctl->path_timer_manager, XQC_TIMER_BANDWIDTH_CALCULATE,
+                   xqc_monotonic_timestamp(), path->path_last_interval);
 }
 
 void
@@ -383,7 +404,9 @@ xqc_timer_init(xqc_timer_manager_t *manager, xqc_log_t *log, void *user_data)
         } else if (type == XQC_TIMER_PATH_DRAINING) {
             timer->timeout_cb = xqc_timer_path_draining_timeout;
             timer->user_data = user_data;
-
+        }  else if (type == XQC_TIMER_BANDWIDTH_CALCULATE) {
+            timer->timeout_cb = xqc_timer_path_bandwidth_calculate;
+            timer->user_data = user_data;
         } else if (type == XQC_TIMER_CONN_IDLE) {
             timer->timeout_cb = xqc_timer_conn_idle_timeout;
             timer->user_data = user_data;

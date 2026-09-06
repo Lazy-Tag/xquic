@@ -97,7 +97,15 @@ elif [ x"$platform" == xandroid ] ; then
     configures="${common_configures}
                 -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK/build/cmake/android.toolchain.cmake
                 -DANDROID_STL=c++_shared
-                -DANDROID_NATIVE_API_LEVEL=android-19"
+                -DANDROID_NATIVE_API_LEVEL=android-19
+                -DXQC_ENABLE_RENO=ON
+                -DXQC_ENABLE_BBR2=ON
+                -DXQC_ENABLE_COPA=OFF
+                -DXQC_ENABLE_UNLIMITED=OFF
+                -DXQC_ENABLE_MP_INTEROP=OFF
+                -DXQC_DISABLE_LOG=OFF
+                -DXQC_ONLY_ERROR_LOG=ON
+                -DXQC_COMPAT_GENERATE_SR_PKT=ON"
 
 elif [ x"$platform" == xharmony ] ; then
     if [ x"$HMOS_CMAKE_TOOLCHAIN" == x ] ; then
@@ -215,5 +223,4 @@ if [ x"$platform" == xios ] ; then
     cp -f $build_dir/include/xquic/* $cur_dir/ios/xquic/xquic/Headers/
 
 fi
-
 
