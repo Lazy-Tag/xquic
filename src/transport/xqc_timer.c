@@ -5,6 +5,7 @@
 #include "src/transport/xqc_stream.h"
 #include "src/transport/xqc_utils.h"
 #include "src/transport/xqc_reinjection.h"
+#include <math.h>
 
 
 static const char * const timer_type_2_str[XQC_TIMER_N] = {
@@ -165,17 +166,80 @@ xqc_timer_path_bandwidth_calculate(xqc_timer_type_t type, xqc_usec_t now, void *
     xqc_connection_t *conn = send_ctl->ctl_conn;
     xqc_path_ctx_t *path = send_ctl->ctl_path;
 
-    uint64_t interval = 1000000 / path->path_last_interval;
-    uint64_t bw = path->path_recv_or_send_for_bw_calc * interval << 3;
-    path->path_last_bandwidth = bw;
-    path->path_bandwidth -= path->path_bandwidth >> 2;
-    path->path_bandwidth += bw >> 2;
-    path->path_max_bandwidth = xqc_max(path->path_max_bandwidth, path->path_bandwidth);
-    path->path_recv_or_send_for_bw_calc = 0;
+    /* One transport-owned sample per path SRTT. Use actual elapsed time,
+     * including a delayed timer wakeup, rather than integer 1e6 / interval. */
+    xqc_usec_t srtt = send_ctl->ctl_srtt > 0 ? send_ctl->ctl_srtt
+        : xqc_max(conn->conn_settings.initial_rtt, 1);
+    if (now > path->path_bandwidth_sample_time) {
+        xqc_usec_t elapsed = now - path->path_bandwidth_sample_time;
+        double rate = (double)path->path_recv_or_send_for_bw_calc * 8000000.0 / elapsed;
+        uint64_t bw = rate >= (double)UINT64_MAX ? UINT64_MAX : (uint64_t)rate;
+        path->path_last_bandwidth = bw;
+        path->path_bandwidth -= path->path_bandwidth >> 2;
+        path->path_bandwidth += bw >> 2;
+        path->path_max_bandwidth = xqc_max(path->path_max_bandwidth, path->path_bandwidth);
 
-    path->path_last_interval = xqc_min(XQC_BANDWIDTH_CALCULATE_TIME, send_ctl->ctl_srtt >> 2);
+        if (conn->conn_type == XQC_CONN_TYPE_SERVER) {
+            if (send_ctl->ctl_bytes_send < path->path_send_sample_bytes) {
+                /* A reset counter cannot define a send-rate interval. */
+                path->path_send_bandwidth = 0;
+                path->path_send_bandwidth_valid = XQC_FALSE;
+            } else {
+                uint64_t sent = send_ctl->ctl_bytes_send - path->path_send_sample_bytes;
+                if (path->path_send_bandwidth_valid || sent > 0) {
+                    rate = (double)sent * 8000000.0 / elapsed;
+                    if (path->path_send_bandwidth_valid) {
+                        double alpha = -expm1(-(double)elapsed / srtt);
+                        rate = (double)path->path_send_bandwidth * (1.0 - alpha)
+                            + rate * alpha;
+                    }
+                    path->path_send_bandwidth = rate >= (double)UINT64_MAX
+                        ? UINT64_MAX : (uint64_t)rate;
+                    path->path_send_bandwidth_valid = XQC_TRUE;
+                }
+            }
+            path->path_send_sample_bytes = send_ctl->ctl_bytes_send;
+        }
+
+        if (conn->conn_type == XQC_CONN_TYPE_CLIENT
+            && (path->path_recv_bandwidth_valid || path->path_recv_unique_for_bw_calc > 0))
+        {
+            rate = (double)path->path_recv_unique_for_bw_calc * 8000000.0 / elapsed;
+            if (path->path_recv_bandwidth_valid) {
+                double alpha = -expm1(-(double)elapsed / srtt);
+                rate = (double)path->path_recv_bandwidth * (1.0 - alpha) + rate * alpha;
+            }
+            path->path_recv_bandwidth = rate >= (double)UINT64_MAX
+                ? UINT64_MAX : (uint64_t)rate;
+            path->path_recv_bandwidth_valid = XQC_TRUE;
+        }
+        path->path_recv_or_send_for_bw_calc = 0;
+        path->path_recv_unique_for_bw_calc = 0;
+        path->path_bandwidth_sample_time = now;
+    } else if (now < path->path_bandwidth_sample_time) {
+        /* Rebase after a clock rollback; never divide by a negative interval. */
+        path->path_bandwidth_sample_time = now;
+        path->path_recv_or_send_for_bw_calc = 0;
+        path->path_recv_unique_for_bw_calc = 0;
+        path->path_recv_bandwidth = 0;
+        path->path_recv_bandwidth_valid = XQC_FALSE;
+        path->path_send_sample_bytes = send_ctl->ctl_bytes_send;
+        path->path_send_bandwidth = 0;
+        path->path_send_bandwidth_valid = XQC_FALSE;
+    }
+
+    path->path_last_interval = srtt;
     xqc_timer_set(&send_ctl->path_timer_manager, XQC_TIMER_BANDWIDTH_CALCULATE,
-                   xqc_monotonic_timestamp(), path->path_last_interval);
+                   now, path->path_last_interval);
+
+    /* Publish idle/zero-rate updates too. This refreshes the application
+     * snapshot; it does not request a new SMDP solve. */
+    if (conn->conn_type == XQC_CONN_TYPE_CLIENT
+        && conn->app_proto_cbs.conn_cbs.conn_qoe_update)
+    {
+        conn->app_proto_cbs.conn_cbs.conn_qoe_update(
+            conn, conn->user_data, conn->proto_data);
+    }
 }
 
 void

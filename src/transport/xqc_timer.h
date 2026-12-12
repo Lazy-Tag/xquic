@@ -19,8 +19,6 @@
 
 #define XQC_PMTUD_START_DELAY               5000
 
-#define XQC_BANDWIDTH_CALCULATE_TIME        200000
-
 typedef enum xqc_timer_level {
     XQC_PATH_LEVEL_TIMER,
     XQC_CONN_LEVEL_TIMER,

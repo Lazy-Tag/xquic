@@ -23,6 +23,7 @@
 #include "src/transport/xqc_fec_scheme.h"
 #include "src/tls/xqc_tls.h"
 #include "src/common/xqc_list.h"
+#include "src/transport/scheduler/weight_stream/xqc_weight_stream_config.h"
 
 #define XQC_MAX_DATAGRAM_REDUNDANCY 2
 #define XQC_MIN_DATAGRAM_REDUNDANT_PROBE_INTERVAL 30000 /* 30ms min probing interval */
@@ -51,8 +52,6 @@ xqc_clamp_to_max_flow_ctl(uint64_t value)
 
 #define XQC_MP_SETTINGS_STR_LEN (30)
 
-#define XQC_QOE_MAX (1e18)
-#define XQC_QOE_EPS (1e-6)
 #define XQC_OWD_MEASUREMENT_SAMPLE_MODULO 50
 
 static const uint32_t MAX_RSP_CONN_CLOSE_CNT = 3;
@@ -340,14 +339,18 @@ typedef struct xqc_ping_record_s {
     uint32_t        ref_cnt;
 } xqc_ping_record_t;
 
+int xqc_conn_schedule_packets_limited(xqc_connection_t *conn,
+    xqc_list_head_t *head, xqc_bool_t packets_are_limited_by_cc,
+    xqc_send_type_t send_type, xqc_path_ctx_t *specific_path,
+    uint32_t packet_limit, uint32_t *scheduled_bytes);
+
 typedef struct xqc_conn_qoe_sched_s {
     uint64_t    allocation_version;
     uint32_t    n;
-    xqc_bool_t  split_active;
     uint64_t    stream_ids[XQC_QOE_MAX_STREAM];
-    int64_t     deficit[XQC_MAX_PATHS_COUNT][XQC_QOE_MAX_STREAM];
-    /* Actual path bytes minus the stream's target path share. */
-    double      path_debt[XQC_MAX_PATHS_COUNT][XQC_QOE_MAX_STREAM];
+    /* Per-path target bytes minus scheduled bytes. DS uses this only for
+     * priority: negative credit and zero path share never prohibit a send. */
+    double      deficit[XQC_MAX_PATHS_COUNT][XQC_QOE_MAX_STREAM];
 } xqc_conn_qoe_sched_t;
 
 #define XQC_SERVER_FIN_BW_LOG_MAX_STREAMS 64

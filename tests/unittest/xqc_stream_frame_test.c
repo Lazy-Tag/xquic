@@ -9,11 +9,112 @@
 #include "src/transport/xqc_frame.h"
 #include "src/transport/xqc_stream.h"
 #include "src/transport/xqc_defs.h"
+#include "src/transport/xqc_send_ctl.h"
 #include "xqc_common_test.h"
+#include <math.h>
+
+static void
+test_received_bandwidth(void)
+{
+    xqc_connection_t *conn = test_engine_connect();
+    CU_ASSERT_PTR_NOT_NULL_FATAL(conn);
+    xqc_stream_t *stream = xqc_stream_create_with_direction(conn, XQC_STREAM_BIDI, NULL);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(stream);
+    /* Overlapping and out-of-order data counts once, before application reads. */
+    const unsigned offsets[] = {10, 20, 15, 0, 0, 50, 30};
+    const unsigned lengths[] = {10, 10, 20, 15, 35, 10, 25};
+    const uint64_t totals[] = {10, 20, 25, 35, 35, 45, 60};
+    for (unsigned i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+        unsigned char data[64] = {0x0e, (unsigned char)stream->stream_id,
+                                  (unsigned char)offsets[i], (unsigned char)lengths[i]};
+        xqc_packet_in_t packet = {0};
+        packet.pi_pkt.pkt_type = XQC_PTYPE_SHORT_HEADER;
+        packet.pi_pkt.pkt_num = i;
+        packet.pos = data;
+        packet.last = data + 4 + lengths[i];
+        packet.buf_size = 4 + lengths[i];
+        CU_ASSERT(xqc_process_stream_frame(conn, &packet) == XQC_OK);
+        CU_ASSERT(conn->conn_initial_path->path_recv_unique_for_bw_calc == totals[i]);
+        CU_ASSERT(stream->stream_data_in.next_read_offset == 0);
+    }
+    xqc_path_ctx_t *path = conn->conn_initial_path;
+    xqc_send_ctl_t *ctl = path->path_send_ctl;
+    xqc_timer_t *timer = &ctl->path_timer_manager.timer[XQC_TIMER_BANDWIDTH_CALCULATE];
+    uint64_t bps = 0;
+    CU_ASSERT(path->path_recv_unique_for_bw_calc == 60);
+    CU_ASSERT(xqc_conn_get_received_bandwidth(conn, &bps) == 0);
+    CU_ASSERT(bps == 0);
+
+    /* Exercise the real path timer, including a delayed first expiry (> 1s).
+     * The old integer reciprocal yielded zero for this interval. */
+    path->path_bandwidth_sample_time = 1000000;
+    ctl->ctl_srtt = 100000;
+    path->path_recv_or_send_for_bw_calc = 240000;
+    path->path_recv_unique_for_bw_calc = 150000;
+    timer->timeout_cb(XQC_TIMER_BANDWIDTH_CALCULATE, 2500000, ctl);
+    CU_ASSERT(path->path_last_bandwidth == 1280000);
+    CU_ASSERT(path->path_recv_bandwidth == 800000);
+    CU_ASSERT(path->path_recv_unique_for_bw_calc == 0);
+    CU_ASSERT(path->path_bandwidth_sample_time == 2500000);
+    CU_ASSERT(timer->expire_time == 2600000); /* per RTT, not RTT/4 */
+    CU_ASSERT(xqc_conn_get_received_bandwidth(conn, &bps) == 1);
+    CU_ASSERT(bps == 800000);
+
+    /* Any number of SMDP/metadata reads leaves the timer and byte window intact. */
+    path->path_recv_unique_for_bw_calc = 10000;
+    for (unsigned i = 0; i < 100; ++i) {
+        CU_ASSERT(xqc_conn_get_received_bandwidth(conn, &bps) == 1);
+        CU_ASSERT(bps == 800000);
+    }
+    CU_ASSERT(path->path_recv_unique_for_bw_calc == 10000);
+    CU_ASSERT(timer->expire_time == 2600000);
+    timer->timeout_cb(XQC_TIMER_BANDWIDTH_CALCULATE, 2600000, ctl);
+    CU_ASSERT(path->path_recv_bandwidth == 800000); /* constant rate */
+
+    /* Empty timer windows decay the estimate even when SMDP never reads it. */
+    timer->timeout_cb(XQC_TIMER_BANDWIDTH_CALCULATE, 2700000, ctl);
+    CU_ASSERT_DOUBLE_EQUAL(path->path_recv_bandwidth, 800000.0 * exp(-1.0), 1.0);
+    for (unsigned i = 1; i <= 30; ++i) {
+        timer->timeout_cb(XQC_TIMER_BANDWIDTH_CALCULATE, 2700000 + i * 100000, ctl);
+    }
+    CU_ASSERT(xqc_conn_get_received_bandwidth(conn, &bps) == 1);
+    CU_ASSERT(bps == 0);
+
+    /* Same-time expiry keeps bytes; changed RTT controls the next deadline. */
+    ctl->ctl_srtt = 250000;
+    path->path_recv_unique_for_bw_calc = 12500;
+    timer->timeout_cb(XQC_TIMER_BANDWIDTH_CALCULATE, 5700000, ctl);
+    CU_ASSERT(path->path_recv_unique_for_bw_calc == 12500);
+    CU_ASSERT(timer->expire_time == 5950000);
+    timer->timeout_cb(XQC_TIMER_BANDWIDTH_CALCULATE, 5950000, ctl);
+    CU_ASSERT(path->path_recv_bandwidth > 0);
+    CU_ASSERT(path->path_recv_bandwidth < 400000);
+
+    /* Active paths sum, closed/validating paths do not contribute. */
+    xqc_path_ctx_t other = {0};
+    other.path_state = XQC_PATH_STATE_ACTIVE;
+    other.path_recv_bandwidth_valid = XQC_TRUE;
+    other.path_recv_bandwidth = 12345;
+    xqc_list_add_tail(&other.path_list, &conn->conn_paths_list);
+    CU_ASSERT(xqc_conn_get_received_bandwidth(conn, &bps) == 1);
+    CU_ASSERT(bps == path->path_recv_bandwidth + 12345);
+    other.path_state = XQC_PATH_STATE_CLOSED;
+    CU_ASSERT(xqc_conn_get_received_bandwidth(conn, &bps) == 1);
+    CU_ASSERT(bps == path->path_recv_bandwidth);
+    xqc_list_del(&other.path_list);
+
+    timer->timeout_cb(XQC_TIMER_BANDWIDTH_CALCULATE, 1, ctl);
+    CU_ASSERT(!path->path_recv_bandwidth_valid);
+    CU_ASSERT(path->path_recv_unique_for_bw_calc == 0);
+    CU_ASSERT(xqc_conn_get_received_bandwidth(conn, &bps) == 0);
+    CU_ASSERT(bps == 0);
+    xqc_engine_destroy(conn->engine);
+}
 
 void
 xqc_test_stream_frame()
 {
+    test_received_bandwidth();
     xqc_int_t ret;
 
     xqc_connection_t *conn = test_engine_connect();

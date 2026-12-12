@@ -168,6 +168,15 @@ struct xqc_path_ctx_s {
     uint64_t            path_max_bandwidth;
     uint64_t            path_recv_or_send_for_bw_calc;
     uint64_t            path_last_interval;
+    xqc_usec_t          path_bandwidth_sample_time;
+    uint64_t            path_recv_unique_for_bw_calc;
+    uint64_t            path_recv_bandwidth;
+    xqc_bool_t          path_recv_bandwidth_valid;
+    /* Successful numbered QUIC sends, including retransmissions and overhead.
+     * Sampled by the bandwidth timer; rate is in bits/s. */
+    uint64_t            path_send_sample_bytes;
+    uint64_t            path_send_bandwidth;
+    xqc_bool_t          path_send_bandwidth_valid;
     uint64_t            path_block_count;
 
     xqc_bool_t          path_recv_ext_frame;

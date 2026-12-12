@@ -111,6 +111,37 @@ xqc_crypto_frame_header_size(uint64_t offset, size_t length)
 
 }
 
+uint64_t
+xqc_stream_new_received_bytes(const xqc_stream_t *stream,
+    uint64_t offset, uint64_t length)
+{
+    uint64_t end = offset + length;
+    uint64_t cursor = xqc_max(offset, stream->stream_data_in.merged_offset_end);
+    if (cursor >= end) {
+        return 0;
+    }
+    if (cursor >= stream->stream_max_recv_offset) {
+        return end - cursor;
+    }
+    uint64_t bytes = 0;
+    xqc_list_head_t *pos;
+    xqc_list_for_each(pos, &stream->stream_data_in.frames_tailq) {
+        const xqc_stream_frame_t *frame =
+            xqc_list_entry(pos, xqc_stream_frame_t, sf_list);
+        if (frame->data_offset >= end) {
+            break;
+        }
+        if (frame->data_offset > cursor) {
+            bytes += frame->data_offset - cursor;
+        }
+        cursor = xqc_max(cursor, frame->data_offset + frame->data_length);
+        if (cursor >= end) {
+            return bytes;
+        }
+    }
+    return bytes + end - cursor;
+}
+
 xqc_int_t
 xqc_insert_stream_frame(xqc_connection_t *conn, xqc_stream_t *stream, xqc_stream_frame_t *new_frame)
 {
@@ -672,6 +703,9 @@ xqc_process_stream_frame(xqc_connection_t *conn, xqc_packet_in_t *packet_in)
         goto free;
     }
 
+    uint64_t new_recv_bytes = (packet_in->pi_flag & XQC_PIF_FEC_RECOVERED)
+        ? 0 : xqc_stream_new_received_bytes(stream, stream_frame->data_offset,
+                                           stream_frame->data_length);
     ret = xqc_insert_stream_frame(conn, stream, stream_frame);
     // sample 0.1% frames
     xqc_usec_t now = xqc_monotonic_timestamp();
@@ -707,6 +741,14 @@ xqc_process_stream_frame(xqc_connection_t *conn, xqc_packet_in_t *packet_in)
                 stream->stream_max_recv_offset, stream->stream_flow_ctl.fc_max_stream_data_can_recv);
         XQC_CONN_ERR(conn, TRA_FLOW_CONTROL_ERROR);
         return -XQC_EPROTO;
+    }
+
+    if (conn->conn_type == XQC_CONN_TYPE_CLIENT && new_recv_bytes > 0) {
+        xqc_path_ctx_t *recv_path =
+            xqc_conn_find_path_by_path_id(conn, packet_in->pi_path_id);
+        if (recv_path) {
+            recv_path->path_recv_unique_for_bw_calc += new_recv_bytes;
+        }
     }
 
     if (stream->stream_data_in.stream_determined

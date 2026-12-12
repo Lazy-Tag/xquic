@@ -2409,6 +2409,18 @@ xqc_conn_settings_t xqc_conn_get_conn_settings_template(xqc_conn_settings_type_t
 XQC_EXPORT_PUBLIC_API
 uint64_t xqc_get_bandwidth(xqc_connection_t *conn);
 
+/* Sum the per-SRTT downstream unique-STREAM rate estimates of active paths.
+ * Engine-thread, read-only API. Returns 0 before a sample, 1 for a valid
+ * estimate (including zero); bps is in bits/s. */
+XQC_EXPORT_PUBLIC_API
+int xqc_conn_get_received_bandwidth(xqc_connection_t *conn, uint64_t *bps);
+
+/* Engine-thread snapshot of unique received STREAM bytes beyond the first
+ * missing offset, summed across non-reset streams. Excludes readable bytes,
+ * missing bytes and retransmitted overlaps; includes HTTP/3 STREAM overhead. */
+XQC_EXPORT_PUBLIC_API
+uint64_t xqc_conn_get_reorder_blocked_bytes(xqc_connection_t *conn);
+
 #ifdef __cplusplus
 }
 #endif

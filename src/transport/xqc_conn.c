@@ -30,7 +30,7 @@
 #include "src/transport/xqc_reinjection.h"
 #include "src/transport/xqc_datagram.h"
 #include "src/transport/xqc_packet.h"
-#include "src/transport/xqc_weighted_stream_scheduler.h"
+#include "src/transport/scheduler/weight_stream/xqc_weighted_stream_scheduler.h"
 #include "src/transport/xqc_fec.h"
 #include "src/transport/xqc_fec_scheme.h"
 #include "src/tls/xqc_tls.h"
@@ -2150,6 +2150,56 @@ xqc_get_bandwidth(xqc_connection_t *conn) {
         total_bw += path->path_bandwidth;
     }
     return total_bw;
+}
+
+uint64_t
+xqc_conn_get_reorder_blocked_bytes(xqc_connection_t *conn)
+{
+    if (!conn) return 0;
+    uint64_t total = 0;
+    xqc_list_head_t *pos, *frame_pos;
+    xqc_list_for_each(pos, &conn->conn_all_streams) {
+        xqc_stream_t *stream = xqc_list_entry(pos, xqc_stream_t, all_stream_list);
+        if (stream->stream_state_recv >= XQC_RECV_STREAM_ST_RESET_RECVD) {
+            continue;
+        }
+        /* Frames are sorted by offset but can overlap. Count their union
+         * beyond the contiguous prefix, never the gaps between them. */
+        uint64_t end = stream->stream_data_in.merged_offset_end;
+        xqc_list_for_each(frame_pos, &stream->stream_data_in.frames_tailq) {
+            xqc_stream_frame_t *frame =
+                xqc_list_entry(frame_pos, xqc_stream_frame_t, sf_list);
+            uint64_t start = xqc_max(end, frame->data_offset);
+            uint64_t frame_end = frame->data_offset + frame->data_length;
+            if (frame_end > start) {
+                total += frame_end - start;
+                end = frame_end;
+            }
+        }
+    }
+    return total;
+}
+
+int
+xqc_conn_get_received_bandwidth(xqc_connection_t *conn, uint64_t *bps)
+{
+    if (!bps) return 0;
+    *bps = 0;
+    if (!conn) return 0;
+    int valid = 0;
+    xqc_list_head_t *pos;
+    xqc_list_for_each(pos, &conn->conn_paths_list) {
+        xqc_path_ctx_t *path = xqc_list_entry(pos, xqc_path_ctx_t, path_list);
+        if (path->path_state != XQC_PATH_STATE_ACTIVE
+            || !path->path_recv_bandwidth_valid)
+        {
+            continue;
+        }
+        valid = 1;
+        *bps = UINT64_MAX - *bps < path->path_recv_bandwidth
+            ? UINT64_MAX : *bps + path->path_recv_bandwidth;
+    }
+    return valid;
 }
 
 static void

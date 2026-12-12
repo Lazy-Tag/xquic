@@ -7,6 +7,10 @@
 
 #include <xquic/xquic_typedef.h>
 
+/* Count bytes not covered by the received prefix or queued STREAM ranges. */
+uint64_t xqc_stream_new_received_bytes(const xqc_stream_t *stream,
+    uint64_t offset, uint64_t length);
+
 /*
  * draft-smith-quic-receive-ts-01: 
  *   enable ECN counts (if bit 0 is set in Features)

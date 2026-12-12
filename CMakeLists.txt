@@ -225,7 +225,12 @@ set(
     TRANSPORT_SOURCES
     "src/transport/xqc_engine.c"
     "src/transport/xqc_conn.c"
-    "src/transport/xqc_weighted_stream_scheduler.c"
+    "src/transport/scheduler/weight_stream/xqc_weighted_stream_scheduler.c"
+    "src/transport/scheduler/weight_stream/xqc_weight_stream_common.c"
+    "src/transport/scheduler/weight_stream/xqc_wrr.c"
+    "src/transport/scheduler/weight_stream/xqc_ds.c"
+    "src/transport/scheduler/weight_stream/xqc_ds_arrival.c"
+    "src/transport/scheduler/weight_stream/xqc_ds_erb.c"
     "src/transport/xqc_client.c"
     "src/transport/xqc_cid.c"
     "src/transport/xqc_packet_parser.c"

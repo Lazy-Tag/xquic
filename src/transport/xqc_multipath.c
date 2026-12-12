@@ -193,9 +193,18 @@ xqc_path_init(xqc_path_ctx_t *path, xqc_connection_t *conn)
 
     if (path->path_id == XQC_INITIAL_PATH_ID) {
         xqc_set_path_state(path, XQC_PATH_STATE_ACTIVE);
+        path->path_bandwidth_sample_time = xqc_monotonic_timestamp();
+        path->path_last_interval = path->path_send_ctl->ctl_srtt > 0
+            ? path->path_send_ctl->ctl_srtt : xqc_max(conn->conn_settings.initial_rtt, 1);
+        path->path_recv_unique_for_bw_calc = 0;
+        path->path_recv_bandwidth = 0;
+        path->path_recv_bandwidth_valid = XQC_FALSE;
+        path->path_send_sample_bytes = path->path_send_ctl->ctl_bytes_send;
+        path->path_send_bandwidth = 0;
+        path->path_send_bandwidth_valid = XQC_FALSE;
         xqc_timer_set(&path->path_send_ctl->path_timer_manager,
-            XQC_TIMER_BANDWIDTH_CALCULATE, xqc_monotonic_timestamp(), XQC_BANDWIDTH_CALCULATE_TIME);
-        path->path_last_interval = XQC_BANDWIDTH_CALCULATE_TIME;
+            XQC_TIMER_BANDWIDTH_CALCULATE, path->path_bandwidth_sample_time,
+            path->path_last_interval);
         conn->validated_path_count++;
     } else {
         /* generate random data for path challenge, store it to validate path_response */
@@ -1094,9 +1103,18 @@ xqc_path_validate(xqc_path_ctx_t *path)
 
     if (path->path_state == XQC_PATH_STATE_VALIDATING) {
         xqc_set_path_state(path, XQC_PATH_STATE_ACTIVE);
+        path->path_bandwidth_sample_time = xqc_monotonic_timestamp();
+        path->path_last_interval = path->path_send_ctl->ctl_srtt > 0
+            ? path->path_send_ctl->ctl_srtt : xqc_max(conn->conn_settings.initial_rtt, 1);
+        path->path_recv_unique_for_bw_calc = 0;
+        path->path_recv_bandwidth = 0;
+        path->path_recv_bandwidth_valid = XQC_FALSE;
+        path->path_send_sample_bytes = path->path_send_ctl->ctl_bytes_send;
+        path->path_send_bandwidth = 0;
+        path->path_send_bandwidth_valid = XQC_FALSE;
         xqc_timer_set(&path->path_send_ctl->path_timer_manager,
-            XQC_TIMER_BANDWIDTH_CALCULATE, xqc_monotonic_timestamp(), XQC_BANDWIDTH_CALCULATE_TIME);
-        path->path_last_interval = XQC_BANDWIDTH_CALCULATE_TIME;
+            XQC_TIMER_BANDWIDTH_CALCULATE, path->path_bandwidth_sample_time,
+            path->path_last_interval);
         path->parent_conn->validated_path_count++;
 
         xqc_log(conn->log, XQC_LOG_DEBUG, 

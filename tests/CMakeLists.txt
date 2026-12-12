@@ -74,6 +74,33 @@ target_link_libraries(test_server ${APP_DEPEND_LIBS})
 target_link_libraries(test_client ${APP_DEPEND_LIBS})
 
 
+# The fixture includes the private policies with deterministic emission/lookup.
+# Exercise history on/off and both the current zero and original 15% gate.
+function(add_qoe_path_soft_test name)
+    add_executable(${name} unittest/xqc_qoe_path_soft_test.c)
+    target_compile_definitions(${name} PRIVATE ${ARGN})
+    target_link_libraries(${name} ${APP_DEPEND_LIBS})
+    add_test(${name} ${name})
+endfunction()
+add_qoe_path_soft_test(qoe_path_soft_test)
+add_qoe_path_soft_test(qoe_path_soft_send_rate_on_test XQC_TEST_DS_USE_SEND_RATE_SAMPLE=1)
+add_qoe_path_soft_test(qoe_path_soft_send_rate_off_test XQC_TEST_DS_USE_SEND_RATE_SAMPLE=0)
+add_qoe_path_soft_test(qoe_path_soft_arrival_off_test XQC_TEST_DS_REORDER_SEND=0)
+add_qoe_path_soft_test(qoe_path_soft_arrival_on_test XQC_TEST_DS_REORDER_SEND=1)
+add_qoe_path_soft_test(qoe_path_soft_history_test XQC_TEST_DS_USE_SEND_HISTORY=1)
+add_qoe_path_soft_test(qoe_path_soft_hysteresis_test XQC_TEST_ERB_IMPROVE_RATIO=0.15)
+add_qoe_path_soft_test(qoe_path_soft_history_hysteresis_test
+    XQC_TEST_DS_USE_SEND_HISTORY=1 XQC_TEST_ERB_IMPROVE_RATIO=0.15)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Preserve production compilation boundaries; mock only the two I/O hooks.
+    add_executable(qoe_weight_stream_link_test unittest/xqc_weight_stream_link_test.c)
+    target_link_libraries(qoe_weight_stream_link_test ${APP_DEPEND_LIBS})
+    set_property(TARGET qoe_weight_stream_link_test APPEND_STRING PROPERTY LINK_FLAGS
+        " -Wl,--wrap=xqc_find_stream_by_id -Wl,--wrap=xqc_conn_schedule_packets_limited")
+    add_test(qoe_weight_stream_link_test qoe_weight_stream_link_test)
+endif()
+
 # build run_tests
 if(HAVE_CUNIT)
 
@@ -168,3 +195,7 @@ if(HAVE_CUNIT)
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
     add_dependencies(check run_tests)
 endif()
+
+add_executable(reorder_blocked_bytes_test unittest/xqc_reorder_blocked_bytes_test.c)
+target_link_libraries(reorder_blocked_bytes_test ${APP_DEPEND_LIBS})
+add_test(reorder_blocked_bytes_test reorder_blocked_bytes_test)

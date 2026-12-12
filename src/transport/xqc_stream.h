@@ -230,15 +230,6 @@ struct xqc_stream_s {
     } stream_fec_ctl;
 };
 
-#define XQC_QOE_SPLIT_HYST 0.00
-
-typedef struct xqc_qoe_stream_item_s {
-    xqc_stream_t *stream;
-    double        w;      /* normalized weight, sum=1 */
-    double        remaining_bytes;
-    uint64_t      remaining_packets;
-} xqc_qoe_stream_item_t;
-
 static inline xqc_stream_type_t
 xqc_get_stream_type(xqc_stream_id_t stream_id)
 {

@@ -11,7 +11,6 @@
 #include "src/transport/xqc_stream.h"
 #include "src/transport/xqc_utils.h"
 #include "src/transport/xqc_packet_out.h"
-#include "src/transport/reinjection_control/xqc_reinj_chorus.h"
 
 #include "src/common/xqc_common.h"
 #include "src/common/xqc_malloc.h"
@@ -126,10 +125,6 @@ xqc_conn_reinject_unack_packets(xqc_connection_t *conn, xqc_reinjection_mode_t m
 {
     xqc_list_head_t *pos, *next;
     xqc_packet_out_t *packet_out;
-    int skip_cnt = 0;
-    xqc_bool_t scan_all = conn->reinj_callback
-        && conn->reinj_callback->xqc_reinj_ctl_can_reinject
-           == xqc_chorus_reinj_ctl_cb.xqc_reinj_ctl_can_reinject;
     xqc_list_for_each_safe(pos, next, &conn->conn_send_queue->sndq_unacked_packets[XQC_PNS_APP_DATA]) {
         packet_out = xqc_list_entry(pos, xqc_packet_out_t, po_list);
         if (conn->reinj_callback
@@ -137,7 +132,7 @@ xqc_conn_reinject_unack_packets(xqc_connection_t *conn, xqc_reinjection_mode_t m
             && conn->reinj_callback->xqc_reinj_ctl_can_reinject(conn->reinj_ctl, packet_out, mode)) {
                     
             if (xqc_conn_try_reinject_packet(conn, packet_out) != XQC_OK) {
-                break;
+                continue;
             }
             conn->conn_reinj_size++;
 
@@ -147,8 +142,6 @@ xqc_conn_reinject_unack_packets(xqc_connection_t *conn, xqc_reinjection_mode_t m
                     xqc_pkt_type_2_str(packet_out->po_pkt.pkt_type),
                     xqc_frame_type_2_str(conn->engine, packet_out->po_frame_types),
                     mode);
-        } else if (!scan_all && skip_cnt++ > 100) {
-            break;
         }
     }
 
